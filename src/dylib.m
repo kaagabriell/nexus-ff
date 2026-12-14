@@ -5,6 +5,9 @@
 #import <string.h>
 #import <mach-o/dyld.h>
 
+extern CFTypeRef SecTaskCopyValueForEntitlement(void *task, CFStringRef entitlement, CFErrorRef *error);
+extern CFStringRef SecTaskCopySigningIdentifier(void *task, CFErrorRef *error);
+
 static NSString *gLogPath = nil;
 static UIView *gHost = nil;
 static UIView *gPanel = nil;
@@ -54,7 +57,7 @@ static CFTypeRef repl_STCVFE(void *task, CFStringRef key, CFErrorRef **err) {
         if ([k isEqualToString:@"aps-environment"])
             return CFBridgingRetain(@"production");
     }
-    return o_STCVFE ? o_STCVFE(task, key, err) : NULL;
+    return o_STCVFE ? o_STCVFE(task, key, (CFErrorRef *)err) : NULL;
 }
 
 static CFStringRef repl_STCSI(void *task, CFErrorRef **err) {
