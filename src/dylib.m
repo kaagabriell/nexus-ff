@@ -67,9 +67,9 @@ static CFTypeRef repl_STCVFE(void *task, CFStringRef key, CFErrorRef **err) {
     return NULL;
 }
 
-static int rebindAll(const char **names, void **repls, void **origs, int n) {
-    struct mach_header_64 *h = (struct mach_header_64 *)_dyld_get_image_header(0);
-    if (!h || h->magic != MH_MAGIC_64) return -1;
+static int rebindImage(void *hdr, const char **names, void **repls, void **origs, int n) {
+    struct mach_header_64 *h = (struct mach_header_64 *)hdr;
+    if (!h || h->magic != MH_MAGIC_64) return 0;
     struct symtab_command *st = NULL;
     struct dysymtab_command *dys = NULL;
     struct segment_command_64 *linkedit = NULL;
@@ -84,7 +84,8 @@ static int rebindAll(const char **names, void **repls, void **origs, int n) {
         }
         cur += lc->cmdsize;
     }
-    if (!st || !dys || !linkedit) return -2;
+    if (!st || !dys || !linkedit) return 0;
+    if (dys->nindirectsyms == 0) return 0;
     intptr_t base = (intptr_t)h;
     struct nlist_64 *syms = (struct nlist_64 *)(base + st->symoff);
     char *strs = (char *)(base + st->stroff);
@@ -96,27 +97,26 @@ static int rebindAll(const char **names, void **repls, void **origs, int n) {
         struct load_command *lc = (struct load_command *)cur;
         if (lc->cmd == LC_SEGMENT_64) {
             struct segment_command_64 *sc = (struct segment_command_64 *)lc;
-            if (strcmp(sc->segname, "__DATA") == 0 || strcmp(sc->segname, "__DATA_CONST") == 0) {
-                struct section_64 *s = (struct section_64 *)((uintptr_t)sc + sizeof(struct segment_command_64));
-                for (uint32_t k = 0; k < sc->nsects; k++, s++) {
-                    if (strcmp(s->sectname, "__la_symbol_ptr") != 0 &&
-                        strcmp(s->sectname, "__nl_symbol_ptr") != 0) continue;
-                    uintptr_t start = base + s->offset;
-                    size_t cnt = s->size / sizeof(void *);
-                    for (size_t p = 0; p < cnt; p++) {
-                        uint32_t idx = ind[s->reserved1 + p];
-                        if (idx & 0x80000000 || idx == 0x40000000) continue;
-                        const char *nm = strs + syms[idx].n_un.n_strx;
-                        for (int j = 0; j < n; j++) {
-                            if (!names[j] || strcmp(nm, names[j]) != 0) continue;
-                            void **slot = (void **)(start + p * sizeof(void *));
-                            if (*slot == repls[j]) continue;
-                            vm_protect(mach_task_self(), (vm_address_t)((uintptr_t)slot & ~0xFFF),
-                                       0x2000, false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-                            if (origs[j] == NULL) origs[j] = *slot;
-                            *slot = repls[j];
-                            done++;
-                        }
+            struct section_64 *s = (struct section_64 *)((uintptr_t)sc + sizeof(struct segment_command_64));
+            for (uint32_t k = 0; k < sc->nsects; k++, s++) {
+                if (strcmp(s->sectname, "__la_symbol_ptr") != 0 &&
+                    strcmp(s->sectname, "__nl_symbol_ptr") != 0 &&
+                    strcmp(s->sectname, "__got") != 0) continue;
+                uintptr_t start = base + s->offset;
+                size_t cnt = s->size / sizeof(void *);
+                for (size_t p = 0; p < cnt; p++) {
+                    uint32_t idx = ind[s->reserved1 + p];
+                    if ((idx & 0x80000000) || idx == 0x40000000 || idx == 0) continue;
+                    const char *nm = strs + syms[idx].n_un.n_strx;
+                    for (int j = 0; j < n; j++) {
+                        if (!names[j] || strcmp(nm, names[j]) != 0) continue;
+                        void **slot = (void **)(start + p * sizeof(void *));
+                        if (*slot == repls[j]) continue;
+                        vm_protect(mach_task_self(), (vm_address_t)((uintptr_t)slot & ~0xFFF),
+                                   0x2000, false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+                        if (origs[j] == NULL) origs[j] = *slot;
+                        *slot = repls[j];
+                        done++;
                     }
                 }
             }
@@ -175,14 +175,27 @@ static void installHooks(void) {
                       (void *)repl_STCVFE, (void *)repl_STCVFE};
     void *origs[5] = {NULL, NULL, NULL, NULL, NULL};
 
-    int r = rebindAll(names, repls, origs, 5);
-    say([NSString stringWithFormat:@"rebind r=%d cnt=%p nm=%p ent=%p", r, origs[0], origs[1], origs[3]]);
+    NSString *bp = [[NSBundle mainBundle] bundlePath];
+    uint32_t total = _dyld_image_count();
+    int sum = 0;
+    for (uint32_t i = 0; i < total; i++) {
+        const char *path = _dyld_get_image_name(i);
+        if (!path) continue;
+        NSString *p = [NSString stringWithUTF8String:path];
+        if (![p hasPrefix:bp]) continue;
+        int r = rebindImage((void *)_dyld_get_image_header(i), names, repls, origs, 5);
+        if (r) {
+            sum += r;
+            say([NSString stringWithFormat:@"img %@ -> %d", [p lastPathComponent], r]);
+        }
+    }
     o_dyld_count = origs[0];
     o_dyld_name = origs[1];
     o_dyld_header = origs[2];
     o_STCVFE = origs[3];
+    say([NSString stringWithFormat:@"rebind total=%d ent=%p cnt=%p", sum, o_STCVFE, o_dyld_count]);
 
-    gHooked = (r > 0);
+    gHooked = (sum > 0);
     dispatch_async(dispatch_get_main_queue(), ^{
         if (gStatus) gStatus.text = [NSString stringWithFormat:@"bypass: %@", (gHooked ? @"on" : @"off")];
     });
@@ -261,7 +274,7 @@ static void attachToGame(void) {
 __attribute__((constructor)) static void entry(void) {
     gLogPath = [[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject]
         stringByAppendingPathComponent:@"nexus.log"];
-    say(@"constructor v1.0 rebind");
+    say(@"constructor v1.1 multi-image");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         installHooks();
