@@ -3,6 +3,10 @@
 #import <dlfcn.h>
 #import <Security/Security.h>
 #import <string.h>
+#import <mach-o/dyld.h>
+#import <mach-o/loader.h>
+#import <mach-o/nlist.h>
+#import <mach/vm_map.h>
 
 static NSString *gLogPath = nil;
 static UIView *gHost = nil;
@@ -63,6 +67,65 @@ static CFTypeRef repl_STCVFE(void *task, CFStringRef key, CFErrorRef **err) {
     return NULL;
 }
 
+static int rebindAll(const char **names, void **repls, void **origs, int n) {
+    struct mach_header_64 *h = (struct mach_header_64 *)_dyld_get_image_header(0);
+    if (!h || h->magic != MH_MAGIC_64) return -1;
+    struct symtab_command *st = NULL;
+    struct dysymtab_command *dys = NULL;
+    struct segment_command_64 *linkedit = NULL;
+    uintptr_t cur = (uintptr_t)h + sizeof(struct mach_header_64);
+    for (uint32_t i = 0; i < h->ncmds; i++) {
+        struct load_command *lc = (struct load_command *)cur;
+        if (lc->cmd == LC_SYMTAB) st = (struct symtab_command *)lc;
+        else if (lc->cmd == LC_DYSYMTAB) dys = (struct dysymtab_command *)lc;
+        else if (lc->cmd == LC_SEGMENT_64) {
+            struct segment_command_64 *sc = (struct segment_command_64 *)lc;
+            if (strcmp(sc->segname, "__LINKEDIT") == 0) linkedit = sc;
+        }
+        cur += lc->cmdsize;
+    }
+    if (!st || !dys || !linkedit) return -2;
+    intptr_t base = (intptr_t)h;
+    struct nlist_64 *syms = (struct nlist_64 *)(base + st->symoff);
+    char *strs = (char *)(base + st->stroff);
+    uint32_t *ind = (uint32_t *)(base + dys->indirectsymoff);
+
+    cur = (uintptr_t)h + sizeof(struct mach_header_64);
+    int done = 0;
+    for (uint32_t i = 0; i < h->ncmds; i++) {
+        struct load_command *lc = (struct load_command *)cur;
+        if (lc->cmd == LC_SEGMENT_64) {
+            struct segment_command_64 *sc = (struct segment_command_64 *)lc;
+            if (strcmp(sc->segname, "__DATA") == 0 || strcmp(sc->segname, "__DATA_CONST") == 0) {
+                struct section_64 *s = (struct section_64 *)((uintptr_t)sc + sizeof(struct segment_command_64));
+                for (uint32_t k = 0; k < sc->nsects; k++, s++) {
+                    if (strcmp(s->sectname, "__la_symbol_ptr") != 0 &&
+                        strcmp(s->sectname, "__nl_symbol_ptr") != 0) continue;
+                    uintptr_t start = base + s->offset;
+                    size_t cnt = s->size / sizeof(void *);
+                    for (size_t p = 0; p < cnt; p++) {
+                        uint32_t idx = ind[s->reserved1 + p];
+                        if (idx & 0x80000000 || idx == 0x40000000) continue;
+                        const char *nm = strs + syms[idx].n_un.n_strx;
+                        for (int j = 0; j < n; j++) {
+                            if (!names[j] || strcmp(nm, names[j]) != 0) continue;
+                            void **slot = (void **)(start + p * sizeof(void *));
+                            if (*slot == repls[j]) continue;
+                            vm_protect(mach_task_self(), (vm_address_t)((uintptr_t)slot & ~0xFFF),
+                                       0x2000, false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+                            if (origs[j] == NULL) origs[j] = *slot;
+                            *slot = repls[j];
+                            done++;
+                        }
+                    }
+                }
+            }
+        }
+        cur += lc->cmdsize;
+    }
+    return done;
+}
+
 static void computeVis(void) {
     if (gVis) return;
     if (!r_dyld_count || !r_dyld_name) return;
@@ -101,32 +164,27 @@ static const void *repl_header(uint32_t i) {
 
 static void installHooks(void) {
     if (gHooked) return;
-    void *ms = dlsym(RTLD_DEFAULT, "MSHookFunction");
-    if (!ms) {
-        void *s = dlopen("libsubstrate.dylib", RTLD_NOW);
-        if (s) ms = dlsym(s, "MSHookFunction");
-    }
-    if (!ms) { say(@"MSHookFunction ausente"); return; }
-    say([NSString stringWithFormat:@"MSHookFunction=%p", ms]);
-    typedef void (*FnHook)(void *, void *, void **);
-    FnHook hook = (FnHook)ms;
-
     r_dyld_count = dlsym(RTLD_DEFAULT, "_dyld_image_count");
     r_dyld_name = dlsym(RTLD_DEFAULT, "_dyld_get_image_name");
     r_dyld_header = dlsym(RTLD_DEFAULT, "_dyld_get_image_header");
     r_STCVFE = dlsym(RTLD_DEFAULT, "SecTaskCopyValueForEntitlement");
-    say([NSString stringWithFormat:@"cnt=%p nm=%p hdr=%p ent=%p",
-         r_dyld_count, r_dyld_name, r_dyld_header, r_STCVFE]);
 
-    if (r_dyld_count) { say(@"hook count..."); hook(r_dyld_count, (void *)repl_count, (void **)&o_dyld_count); say(@"count ok"); }
-    if (r_dyld_name) { say(@"hook name..."); hook(r_dyld_name, (void *)repl_name, (void **)&o_dyld_name); say(@"name ok"); }
-    if (r_dyld_header) { say(@"hook header..."); hook(r_dyld_header, (void *)repl_header, (void **)&o_dyld_header); say(@"header ok"); }
-    if (r_STCVFE) { say(@"hook ent..."); hook(r_STCVFE, (void *)repl_STCVFE, (void **)&o_STCVFE); say(@"ent ok"); }
+    const char *names[5] = {"_dyld_image_count", "_dyld_get_image_name", "_dyld_get_image_header",
+                            "SecTaskCopyValueForEntitlement", "SecTaskCopySigningIdentifier"};
+    void *repls[5] = {(void *)repl_count, (void *)repl_name, (void *)repl_header,
+                      (void *)repl_STCVFE, (void *)repl_STCVFE};
+    void *origs[5] = {NULL, NULL, NULL, NULL, NULL};
 
-    gHooked = YES;
-    say(@"hooks concluidos");
+    int r = rebindAll(names, repls, origs, 5);
+    say([NSString stringWithFormat:@"rebind r=%d cnt=%p nm=%p ent=%p", r, origs[0], origs[1], origs[3]]);
+    o_dyld_count = origs[0];
+    o_dyld_name = origs[1];
+    o_dyld_header = origs[2];
+    o_STCVFE = origs[3];
+
+    gHooked = (r > 0);
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (gStatus) gStatus.text = @"bypass: on";
+        if (gStatus) gStatus.text = [NSString stringWithFormat:@"bypass: %@", (gHooked ? @"on" : @"off")];
     });
 }
 
@@ -203,7 +261,7 @@ static void attachToGame(void) {
 __attribute__((constructor)) static void entry(void) {
     gLogPath = [[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject]
         stringByAppendingPathComponent:@"nexus.log"];
-    say(@"constructor v0.9");
+    say(@"constructor v1.0 rebind");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         installHooks();
