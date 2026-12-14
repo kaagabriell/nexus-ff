@@ -3,8 +3,6 @@
 #import <dlfcn.h>
 #import <Security/Security.h>
 #import <string.h>
-#import <errno.h>
-#import <mach-o/dyld.h>
 #import <mach/vm_map.h>
 #import <libkern/OSCacheControl.h>
 #import <sys/mman.h>
@@ -16,17 +14,7 @@ static UILabel *gStatus = nil;
 static BOOL gHooked = NO;
 
 static void *r_STCVFE = NULL;
-static void *r_dyld_count = NULL;
-static void *r_dyld_name = NULL;
-static void *r_dyld_header = NULL;
-
-static uint32_t (*o_dyld_count)(void);
-static const char *(*o_dyld_name)(uint32_t);
-static const void *(*o_dyld_header)(uint32_t);
 static CFTypeRef (*o_STCVFE)(void *, CFStringRef, CFErrorRef **);
-
-static int *gVis = NULL;
-static int gVisCount = 0;
 
 static void say(NSString *s) {
     NSDateFormatter *f = [NSDateFormatter new];
@@ -66,45 +54,21 @@ static CFTypeRef repl_STCVFE(void *task, CFStringRef key, CFErrorRef **err) {
     return o_STCVFE ? o_STCVFE(task, key, err) : NULL;
 }
 
-static void computeVis(void) {
-    if (gVis) return;
-    if (!r_dyld_count || !r_dyld_name) return;
-    uint32_t (*fc)(void) = (uint32_t (*)(void))r_dyld_count;
-    const char *(*fn)(uint32_t) = (const char *(*)(uint32_t))r_dyld_name;
-    int n = (int)fc();
-    int *tmp = calloc(n + 1, sizeof(int));
-    int c = 0;
-    for (int i = 0; i < n; i++) {
-        const char *nm = fn((uint32_t)i);
-        if (!nm) continue;
-        if (strstr(nm, "libnxs") || strstr(nm, "libsubstrate")) continue;
-        tmp[c++] = i;
+static BOOL isPcRelative(uint32_t *p) {
+    for (int i = 0; i < 4; i++) {
+        uint32_t v = p[i];
+        if ((v & 0x9F000000) == 0x90000000) return YES;
+        if ((v & 0x9F000000) == 0x10000000) return YES;
+        if ((v & 0xFC000000) == 0x14000000) return YES;
+        if ((v & 0xFC000000) == 0x94000000) return YES;
+        if ((v & 0xFF000000) == 0x18000000) return YES;
+        if ((v & 0x7E000000) == 0x34000000) return YES;
     }
-    gVisCount = c;
-    gVis = tmp;
-}
-
-static uint32_t repl_count(void) {
-    computeVis();
-    if (!gVis) return o_dyld_count ? o_dyld_count() : 0;
-    return (uint32_t)gVisCount;
-}
-
-static const char *repl_name(uint32_t i) {
-    computeVis();
-    if (!gVis) return o_dyld_name ? o_dyld_name(i) : NULL;
-    if (i >= (uint32_t)gVisCount) return o_dyld_name ? o_dyld_name(i) : NULL;
-    return o_dyld_name ? o_dyld_name((uint32_t)gVis[i]) : NULL;
-}
-
-static const void *repl_header(uint32_t i) {
-    computeVis();
-    if (!gVis) return o_dyld_header ? o_dyld_header(i) : NULL;
-    if (i >= (uint32_t)gVisCount) return o_dyld_header ? o_dyld_header(i) : NULL;
-    return o_dyld_header ? o_dyld_header((uint32_t)gVis[i]) : NULL;
+    return NO;
 }
 
 static void *makeTramp(void *target) {
+    if (isPcRelative((uint32_t *)target)) return NULL;
     uint32_t *page = mmap(NULL, 0x4000, PROT_READ | PROT_WRITE | PROT_EXEC,
                           MAP_PRIVATE | MAP_ANON, -1, 0);
     if (page == MAP_FAILED) return NULL;
@@ -121,12 +85,7 @@ static BOOL patchJump(void *target, void *repl) {
     uintptr_t page = (uintptr_t)target & ~(uintptr_t)0xFFF;
     kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)page, 0x4000, false,
                                   VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-    if (kr != KERN_SUCCESS) {
-        errno = 0;
-        int mr = mprotect((void *)page, 0x4000, PROT_READ | PROT_WRITE | PROT_EXEC);
-        say([NSString stringWithFormat:@"prot kr=%d mp=%d e=%d", kr, mr, errno]);
-        if (mr != 0) return NO;
-    }
+    if (kr != KERN_SUCCESS) return NO;
     uint32_t *t = (uint32_t *)target;
     t[0] = 0x58000050;
     t[1] = 0xD61F0200;
@@ -135,28 +94,19 @@ static BOOL patchJump(void *target, void *repl) {
     return YES;
 }
 
-static void hookOne(const char *sym, void *repl, void **real, void **tramp) {
-    void *p = dlsym(RTLD_DEFAULT, sym);
-    if (!p) { say([NSString stringWithFormat:@"%s ausente", sym]); return; }
-    void *tr = makeTramp(p);
-    if (!tr) { say([NSString stringWithFormat:@"%s tramp falhou", sym]); return; }
-    if (!patchJump(p, repl)) { say([NSString stringWithFormat:@"%s patch falhou", sym]); return; }
-    *real = p;
-    *tramp = tr;
-    say([NSString stringWithFormat:@"%s ok", sym]);
-}
-
 static void installHooks(void) {
     if (gHooked) return;
-    void *t = NULL;
-    hookOne("SecTaskCopyValueForEntitlement", (void *)repl_STCVFE, &r_STCVFE, (void **)&o_STCVFE);
-    hookOne("_dyld_image_count", (void *)repl_count, &r_dyld_count, &t); o_dyld_count = t; t = NULL;
-    hookOne("_dyld_get_image_name", (void *)repl_name, &r_dyld_name, &t); o_dyld_name = t; t = NULL;
-    hookOne("_dyld_get_image_header", (void *)repl_header, &r_dyld_header, &t); o_dyld_header = t;
-    gHooked = (r_STCVFE != NULL);
-    say([NSString stringWithFormat:@"hooks=%d", gHooked]);
+    void *p = dlsym(RTLD_DEFAULT, "SecTaskCopyValueForEntitlement");
+    if (!p) { say(@"SecTask ausente"); return; }
+    void *tr = makeTramp(p);
+    if (!tr) { say(@"SecTask tramp inseguro"); return; }
+    if (!patchJump(p, (void *)repl_STCVFE)) { say(@"SecTask patch falhou"); return; }
+    r_STCVFE = p;
+    o_STCVFE = (CFTypeRef (*)(void *, CFStringRef, CFErrorRef **))tr;
+    gHooked = YES;
+    say(@"bypass instalado");
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (gStatus) gStatus.text = [NSString stringWithFormat:@"bypass: %@", (gHooked ? @"on" : @"off")];
+        if (gStatus) gStatus.text = @"bypass: on";
     });
 }
 
@@ -233,7 +183,7 @@ static void attachToGame(void) {
 __attribute__((constructor)) static void entry(void) {
     gLogPath = [[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject]
         stringByAppendingPathComponent:@"nexus.log"];
-    say(@"constructor v1.4 prot");
+    say(@"constructor v1.5");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         installHooks();
