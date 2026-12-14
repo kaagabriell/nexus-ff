@@ -19,18 +19,11 @@ jobs:
       - name: stub
         run: |
           mkdir -p libstub
-          {
-            echo "--- !tapi-tbd"
-            echo "tbd-version: 4"
-            echo "targets: [ arm64-ios ]"
-            echo "install-name: '/usr/lib/libSystem.B.dylib'"
-            echo "current-version: 1311.100.3"
-            echo "compatibility-version: 1"
-            echo "exports:"
-            echo "  - targets: [ arm64-ios ]"
-            echo "    symbols: [ _dyld_stub_binder ]"
-          } > libstub/libSystem.tbd
-          cat libstub/libSystem.tbd
+          echo 'int nxs_stub;' > libstub/empty.c
+          clang -target arm64-apple-ios14.0 -dynamiclib -nostdlib -O2 \
+            -Wl,-install_name,/usr/lib/libSystem.B.dylib \
+            -fuse-ld=lld -o libstub/libSystem.dylib libstub/empty.c
+          file libstub/libSystem.dylib
       - name: compile
         run: |
           SDK="$PWD/$(ls -d *.sdk | head -1)"
@@ -42,16 +35,26 @@ jobs:
           ls -la out
           file out/libnxs.dylib
           python3 - <<'PY'
-          import struct
-          d=open('out/libnxs.dylib','rb').read()
-          n=struct.unpack('<I',d[16:20])[0]
-          o=32
+          import struct, sys
+          d = open('out/libnxs.dylib', 'rb').read()
+          n = struct.unpack('<I', d[16:20])[0]
+          o = 32
+          got = []
           for i in range(n):
-              c,cs=struct.unpack('<II',d[o:o+8])
-              if c in (0xc,0xd,0x80000018):
-                  no=struct.unpack('<I',d[o+8:o+12])[0]
-                  print('LC',hex(c),d[o+no:o+cs].split(b'\x00')[0])
-              o+=cs
+              c, cs = struct.unpack('<II', d[o:o+8])
+              if c in (0xc, 0xd, 0x80000018):
+                  no = struct.unpack('<I', d[o+8:o+12])[0]
+                  p = d[o+no:o+cs].split(b'\x00')[0]
+                  print('LC', hex(c), p)
+                  got.append(p)
+              o += cs
+          if not any(b'libSystem' in x for x in got):
+              print('FALTA libSystem')
+              sys.exit(1)
+          if not any(b'libnxs_v19' in x for x in got):
+              print('FALTA install_name')
+              sys.exit(1)
+          print('OK dependencias')
           PY
       - uses: actions/upload-artifact@v4
         with:
