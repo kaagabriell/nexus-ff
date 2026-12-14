@@ -10,11 +10,18 @@ static UIView *gPanel = nil;
 static UILabel *gStatus = nil;
 static BOOL gHooked = NO;
 
-static void *(*o_STCVFE)(void *, CFStringRef, CFErrorRef **);
+static CFTypeRef (*r_STCVFE)(void *, CFStringRef, CFErrorRef **);
+static CFStringRef (*r_STCSI)(void *, CFErrorRef **);
+static uint32_t (*r_dyld_count)(void);
+static const char *(*r_dyld_name)(uint32_t);
+static const void *(*r_dyld_header)(uint32_t);
+
+static CFTypeRef (*o_STCVFE)(void *, CFStringRef, CFErrorRef **);
 static CFStringRef (*o_STCSI)(void *, CFErrorRef **);
 static uint32_t (*o_dyld_count)(void);
 static const char *(*o_dyld_name)(uint32_t);
 static const void *(*o_dyld_header)(uint32_t);
+
 static int *gVis = NULL;
 static int gVisCount = 0;
 
@@ -53,7 +60,9 @@ static CFTypeRef repl_STCVFE(void *task, CFStringRef key, CFErrorRef **err) {
         if ([k isEqualToString:@"aps-environment"])
             return CFBridgingRetain(@"production");
     }
-    return o_STCVFE ? o_STCVFE(task, key, err) : NULL;
+    if (o_STCVFE) return o_STCVFE(task, key, err);
+    if (r_STCVFE) return r_STCVFE(task, key, err);
+    return NULL;
 }
 
 static CFStringRef repl_STCSI(void *task, CFErrorRef **err) {
@@ -62,12 +71,12 @@ static CFStringRef repl_STCSI(void *task, CFErrorRef **err) {
 
 static void computeVis(void) {
     if (gVis) return;
-    if (!o_dyld_count || !o_dyld_name) return;
-    int n = (int)o_dyld_count();
+    if (!r_dyld_count || !r_dyld_name) return;
+    int n = (int)r_dyld_count();
     int *tmp = calloc(n + 1, sizeof(int));
     int c = 0;
     for (int i = 0; i < n; i++) {
-        const char *nm = o_dyld_name((uint32_t)i);
+        const char *nm = r_dyld_name((uint32_t)i);
         if (!nm) continue;
         if (strstr(nm, "libnxs") || strstr(nm, "libsubstrate")) continue;
         tmp[c++] = i;
@@ -78,47 +87,52 @@ static void computeVis(void) {
 
 static uint32_t repl_count(void) {
     computeVis();
+    if (!gVis) return r_dyld_count ? r_dyld_count() : 0;
     return (uint32_t)gVisCount;
 }
 
 static const char *repl_name(uint32_t i) {
     computeVis();
-    if (!gVis || i >= (uint32_t)gVisCount) return NULL;
-    return o_dyld_name ? o_dyld_name((uint32_t)gVis[i]) : NULL;
+    if (!gVis) return r_dyld_name ? r_dyld_name(i) : NULL;
+    if (i >= (uint32_t)gVisCount) return NULL;
+    return r_dyld_name ? r_dyld_name((uint32_t)gVis[i]) : NULL;
 }
 
 static const void *repl_header(uint32_t i) {
     computeVis();
-    if (!gVis || i >= (uint32_t)gVisCount) return NULL;
-    return o_dyld_header ? o_dyld_header((uint32_t)gVis[i]) : NULL;
+    if (!gVis) return r_dyld_header ? r_dyld_header(i) : NULL;
+    if (i >= (uint32_t)gVisCount) return NULL;
+    return r_dyld_header ? r_dyld_header((uint32_t)gVis[i]) : NULL;
 }
 
 static void installHooks(void) {
     if (gHooked) return;
     void *ms = dlsym(RTLD_DEFAULT, "MSHookFunction");
     if (!ms) {
-        void *s = dlopen("/usr/lib/libsubstrate.dylib", RTLD_NOW);
-        if (!s) s = dlopen("@executable_path/Frameworks/libsubstrate.dylib", RTLD_NOW);
+        void *s = dlopen("libsubstrate.dylib", RTLD_NOW);
         if (s) ms = dlsym(s, "MSHookFunction");
     }
     if (!ms) { say(@"MSHookFunction ausente"); return; }
     typedef void (*FnHook)(void *, void *, void **);
     FnHook hook = (FnHook)ms;
 
-    void *p1 = dlsym(RTLD_DEFAULT, "SecTaskCopyValueForEntitlement");
-    if (p1) { hook(p1, (void *)repl_STCVFE, (void **)&o_STCVFE); say(@"hook entitlements ok"); }
-    void *p2 = dlsym(RTLD_DEFAULT, "SecTaskCopySigningIdentifier");
-    if (p2) { hook(p2, (void *)repl_STCSI, (void **)&o_STCSI); say(@"hook signing ok"); }
-    void *p3 = dlsym(RTLD_DEFAULT, "_dyld_image_count");
-    void *p4 = dlsym(RTLD_DEFAULT, "_dyld_get_image_name");
-    void *p5 = dlsym(RTLD_DEFAULT, "_dyld_get_image_header");
-    if (p3) { hook(p3, (void *)repl_count, (void **)&o_dyld_count); say(@"hook dyld count ok"); }
-    if (p4) { hook(p4, (void *)repl_name, (void **)&o_dyld_name); say(@"hook dyld name ok"); }
-    if (p5) { hook(p5, (void *)repl_header, (void **)&o_dyld_header); say(@"hook dyld header ok"); }
+    r_STCVFE = dlsym(RTLD_DEFAULT, "SecTaskCopyValueForEntitlement");
+    r_STCSI = dlsym(RTLD_DEFAULT, "SecTaskCopySigningIdentifier");
+    r_dyld_count = dlsym(RTLD_DEFAULT, "_dyld_image_count");
+    r_dyld_name = dlsym(RTLD_DEFAULT, "_dyld_get_image_name");
+    r_dyld_header = dlsym(RTLD_DEFAULT, "_dyld_get_image_header");
+    say(@"ponteiros reais resolvidos");
+
+    if (r_STCVFE) { say(@"hook entitlements..."); hook(r_STCVFE, (void *)repl_STCVFE, (void **)&o_STCVFE); say(@"ok"); }
+    if (r_STCSI) { say(@"hook signing..."); hook(r_STCSI, (void *)repl_STCSI, (void **)&o_STCSI); say(@"ok"); }
+    if (r_dyld_count) { say(@"hook count..."); hook(r_dyld_count, (void *)repl_count, (void **)&o_dyld_count); say(@"ok"); }
+    if (r_dyld_name) { say(@"hook name..."); hook(r_dyld_name, (void *)repl_name, (void **)&o_dyld_name); say(@"ok"); }
+    if (r_dyld_header) { say(@"hook header..."); hook(r_dyld_header, (void *)repl_header, (void **)&o_dyld_header); say(@"ok"); }
 
     gHooked = YES;
+    say(@"hooks concluidos");
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (gStatus) gStatus.text = [NSString stringWithFormat:@"bypass: %@", (gHooked ? @"on" : @"off")];
+        if (gStatus) gStatus.text = @"bypass: on";
     });
 }
 
@@ -195,7 +209,7 @@ static void attachToGame(void) {
 __attribute__((constructor)) static void entry(void) {
     gLogPath = [[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject]
         stringByAppendingPathComponent:@"nexus.log"];
-    say(@"constructor v0.6");
+    say(@"constructor v0.7");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         installHooks();
