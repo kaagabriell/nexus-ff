@@ -1,18 +1,25 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
-#import <Security/Security.h>
 
-extern CFTypeRef SecTaskCopyValueForEntitlement(void *task, CFStringRef entitlement, CFErrorRef *error);
-extern CFStringRef SecTaskCopySigningIdentifier(void *task, CFErrorRef *error);
+#define NXS_VER "1.9"
+
+typedef struct Il2CppDomain Il2CppDomain;
+
+typedef struct { const void *rep; const void *orig; } nxs_ipo;
+
+extern CFTypeRef SecTaskCopyValueForEntitlement(void *task, CFStringRef key, CFErrorRef **err);
+extern CFStringRef SecTaskCopySigningIdentifier(void *task, CFErrorRef **err);
 
 static NSString *gLogPath = nil;
 static UIView *gHost = nil;
 static UIView *gPanel = nil;
 static UILabel *gStatus = nil;
-static BOOL gHooked = NO;
+static int gTries = 0;
+static int gAssemblies = -1;
+static BOOL gAttached = NO;
 
-static CFTypeRef (*o_STCVFE)(void *, CFStringRef, CFErrorRef **);
+static void *(*o_STCVFE)(void *, CFStringRef, CFErrorRef **);
 static CFStringRef (*o_STCSI)(void *, CFErrorRef **);
 
 static void say(NSString *s) {
@@ -49,50 +56,23 @@ static CFTypeRef repl_STCVFE(void *task, CFStringRef key, CFErrorRef **err) {
             return CFBridgingRetain(@[@"group.freefire"]);
         if ([k isEqualToString:@"aps-environment"])
             return CFBridgingRetain(@"production");
+        if ([k isEqualToString:@"com.apple.developer.associated-domains"])
+            return CFBridgingRetain(@[@"applinks:game.ff.garena.com"]);
     }
-    static int busy = 0;
-    if (o_STCVFE && o_STCVFE != repl_STCVFE && !busy) {
-        busy = 1;
-        CFTypeRef r = o_STCVFE(task, key, (CFErrorRef *)err);
-        busy = 0;
-        if (r) return r;
-    }
+    if (!o_STCVFE) o_STCVFE = dlsym(RTLD_NEXT, "SecTaskCopyValueForEntitlement");
+    if (o_STCVFE) return o_STCVFE(task, key, err);
     return NULL;
 }
 
 static CFStringRef repl_STCSI(void *task, CFErrorRef **err) {
-    static int busy = 0;
-    if (o_STCSI && o_STCSI != repl_STCSI && !busy) {
-        busy = 1;
-        CFStringRef r = o_STCSI(task, (CFErrorRef *)err);
-        busy = 0;
-        if (r) return r;
-    }
     return (CFStringRef)CFBridgingRetain(@"com.dts.freefireth");
 }
 
-typedef struct { const void *rep; const void *orig; } nxs_pair_t;
-
 __attribute__((used, section("__DATA,__interpose")))
-static const nxs_pair_t g_pairs[] = {
+static const nxs_ipo g_ipo[] = {
     { (const void *)repl_STCVFE, (const void *)SecTaskCopyValueForEntitlement },
     { (const void *)repl_STCSI, (const void *)SecTaskCopySigningIdentifier },
 };
-
-static void resolveOriginals(void) {
-    void *hs = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_NOW);
-    if (hs) {
-        o_STCVFE = (CFTypeRef (*)(void *, CFStringRef, CFErrorRef **))dlsym(hs, "SecTaskCopyValueForEntitlement");
-        o_STCSI = (CFStringRef (*)(void *, CFErrorRef **))dlsym(hs, "SecTaskCopySigningIdentifier");
-    }
-    if (!o_STCVFE) o_STCVFE = (CFTypeRef (*)(void *, CFStringRef, CFErrorRef **))dlsym(RTLD_DEFAULT, "SecTaskCopyValueForEntitlement");
-    if (!o_STCSI) o_STCSI = (CFStringRef (*)(void *, CFErrorRef **))dlsym(RTLD_DEFAULT, "SecTaskCopySigningIdentifier");
-    gHooked = (o_STCVFE != NULL);
-    say([NSString stringWithFormat:@"constructor v1.9 sec ent=%p si=%p direto=%@",
-         o_STCVFE, o_STCSI,
-         ((o_STCVFE != (void *)repl_STCVFE) ? @"sim" : @"nao")]);
-    if (gStatus) gStatus.text = [NSString stringWithFormat:@"bypass: %@", (gHooked ? @"on" : @"off")];
-}
 
 static void buildPanel(void) {
     if (gPanel || !gHost) return;
@@ -103,11 +83,10 @@ static void buildPanel(void) {
     gPanel.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.94];
     gPanel.layer.cornerRadius = 14;
     gPanel.layer.borderWidth = 1;
-    gPanel.layer.borderColor = [UIColor colorWithRed:0.25 green:0.85 blue:0.45 alpha:0.6].CGColor;
-    gPanel.clipsToBounds = YES;
+    gPanel.layer.borderColor = [UIColor colorWithRed:0.25 green:0.95 blue:0.5 alpha:0.5].CGColor;
 
     UILabel *t = [[UILabel alloc] initWithFrame:CGRectMake(16, 10, w - 60, 28)];
-    t.text = @"NEXUS";
+    t.text = @"NEXUS " NXS_VER;
     t.textColor = [UIColor colorWithRed:0.3 green:0.95 blue:0.5 alpha:1];
     t.font = [UIFont monospacedSystemFontOfSize:20 weight:UIFontWeightBold];
     [gPanel addSubview:t];
@@ -122,8 +101,19 @@ static void buildPanel(void) {
     gStatus = [[UILabel alloc] initWithFrame:CGRectMake(16, 40, w - 32, 20)];
     gStatus.textColor = [UIColor colorWithWhite:0.7 alpha:1];
     gStatus.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
-    gStatus.text = [NSString stringWithFormat:@"bypass: %@", (gHooked ? @"on" : @"off")];
+    gStatus.text = [NSString stringWithFormat:@"il2cpp: %@  bypass: on",
+                    (gAssemblies >= 0 ? @"ok" : @"-")];
     [gPanel addSubview:gStatus];
+
+    UIView *line = [[UIView alloc] initWithFrame:CGRectMake(16, 66, w - 32, 1)];
+    line.backgroundColor = [UIColor colorWithWhite:1 alpha:0.15];
+    [gPanel addSubview:line];
+
+    UILabel *ph = [[UILabel alloc] initWithFrame:CGRectMake(16, 80, w - 32, 40)];
+    ph.text = @"Aba de funcoes: proxima etapa";
+    ph.textColor = [UIColor colorWithWhite:0.55 alpha:1];
+    ph.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular];
+    [gPanel addSubview:ph];
 
     gPanel.alpha = 0;
     gPanel.hidden = YES;
@@ -138,19 +128,23 @@ static void toggleMenu(void) {
         if (gPanel.hidden) {
             gPanel.hidden = NO;
             [UIView animateWithDuration:0.15 animations:^{ gPanel.alpha = 1; }];
+            say(@"menu aberto");
         } else {
             [UIView animateWithDuration:0.15 animations:^{ gPanel.alpha = 0; }
                              completion:^(BOOL f){ gPanel.hidden = YES; }];
+            say(@"menu fechado");
         }
     });
 }
 
 static void attachToGame(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (gHost) return;
-        UIView *v = UIApplication.sharedApplication.keyWindow.rootViewController.view;
+        if (gAttached) return;
+        if (gTries++ > 60) { say(@"desisti de anexar"); return; }
+        UIWindow *w = UIApplication.sharedApplication.keyWindow;
+        UIView *v = w.rootViewController.view;
         if (!v) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{ attachToGame(); });
             return;
         }
@@ -161,14 +155,52 @@ static void attachToGame(void) {
         g.numberOfTapsRequired = 1;
         g.cancelsTouchesInView = NO;
         [gHost addGestureRecognizer:g];
+        gAttached = YES;
+        say(@"gesto 3 dedos instalado");
+    });
+}
+
+static void probeIl2cpp(void) {
+    NSString *p = [[[NSBundle mainBundle] bundlePath]
+        stringByAppendingPathComponent:@"Frameworks/UnityFramework.framework/UnityFramework"];
+    void *h = dlopen(p.UTF8String, RTLD_NOW);
+    if (!h) { say([NSString stringWithFormat:@"dlopen falhou: %s", dlerror()]); return; }
+    void *sym = dlsym(h, "il2cpp_domain_get");
+    if (!sym) { say(@"sem il2cpp_domain_get"); return; }
+    typedef Il2CppDomain *(*FnDomain)(void);
+    Il2CppDomain *dom = ((FnDomain)sym)();
+    say([NSString stringWithFormat:@"il2cpp ok dom=%p", dom]);
+    void *sym2 = dlsym(h, "il2cpp_domain_get_assemblies");
+    if (sym2) {
+        typedef size_t (*FnAsm)(const Il2CppDomain *, size_t *);
+        size_t n = 0;
+        ((FnAsm)sym2)(dom, &n);
+        gAssemblies = (int)n;
+        say([NSString stringWithFormat:@"assemblies=%zu", n]);
+    } else {
+        say(@"sem il2cpp_domain_get_assemblies");
+    }
+}
+
+static void retryProbe(void) {
+    if (gTries > 80) { say(@"desisti do il2cpp"); return; }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        probeIl2cpp();
+        if (gAssemblies < 0) retryProbe();
     });
 }
 
 __attribute__((constructor)) static void entry(void) {
-    gLogPath = [[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject]
-        stringByAppendingPathComponent:@"nexus.log"];
-    say(@"boot v1.9");
-    resolveOriginals();
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{ attachToGame(); });
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        gLogPath = [docs stringByAppendingPathComponent:@"nexus.log"];
+        say([NSString stringWithFormat:@"NEXUS v%s carregando", NXS_VER]);
+        say(@"interpose: entitlements");
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            attachToGame();
+            retryProbe();
+        });
+    });
 }
