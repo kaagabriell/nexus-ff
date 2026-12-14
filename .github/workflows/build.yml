@@ -4,14 +4,14 @@ on:
   workflow_dispatch:
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - name: compile
         run: |
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           mkdir -p out
-          clang -arch arm64 -miphoneos-version-min=14.0 -isysroot "$SDK" -dynamiclib -fobjc-arc -O2 -framework Foundation -framework UIKit -framework CoreGraphics -framework Security -Wl,-undefined,dynamic_lookup -install_name @executable_path/Frameworks/libnxs.dylib -o out/libnxs.dylib src/dylib.m
+          clang -arch arm64 -miphoneos-version-min=14.0 -isysroot "$SDK" -dynamiclib -fobjc-arc -O2 -framework Foundation -framework UIKit -framework CoreGraphics -framework Security -Wl,-undefined,dynamic_lookup -install_name @executable_path/Frameworks/libnxs_v19.dylib -o out/libnxs.dylib src/dylib.m
       - uses: actions/upload-artifact@v4
         with:
           name: libnxs
