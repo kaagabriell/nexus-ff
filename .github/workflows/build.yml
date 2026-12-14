@@ -21,10 +21,11 @@ jobs:
           SDK="$PWD/$(ls -d *.sdk | head -1)"
           mkdir -p out
           clang -target arm64-apple-ios14.0 -isysroot "$SDK" -dynamiclib -fobjc-arc -O2 \
-            -framework Foundation -framework UIKit -framework CoreGraphics -framework Security \
-            -Wl,-undefined,dynamic_lookup \
+            -nostdlib -Wl,-undefined,dynamic_lookup \
             -Wl,-install_name,@executable_path/Frameworks/libnxs_v19.dylib \
             -fuse-ld=lld -o out/libnxs.dylib src/dylib.m
+          ls -la out
+          file out/libnxs.dylib
       - uses: actions/upload-artifact@v4
         with:
           name: libnxs
