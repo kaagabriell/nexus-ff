@@ -2,12 +2,9 @@
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
 #import <Security/Security.h>
-#import <string.h>
-#import <mach-o/dyld.h>
 
 extern CFTypeRef SecTaskCopyValueForEntitlement(void *task, CFStringRef entitlement, CFErrorRef *error);
 extern CFStringRef SecTaskCopySigningIdentifier(void *task, CFErrorRef *error);
-extern void _dyld_func_lookup(const char *name, void **addr);
 
 static NSString *gLogPath = nil;
 static UIView *gHost = nil;
@@ -17,14 +14,6 @@ static BOOL gHooked = NO;
 
 static CFTypeRef (*o_STCVFE)(void *, CFStringRef, CFErrorRef **);
 static CFStringRef (*o_STCSI)(void *, CFErrorRef **);
-static uint32_t (*o_dyld_count)(void);
-static const char *(*o_dyld_name)(uint32_t);
-static const void *(*o_dyld_header)(uint32_t);
-
-static int *gVis = NULL;
-static int gVisCount = 0;
-static volatile int gBusy = 0;
-static volatile int gReady = 0;
 
 static void say(NSString *s) {
     NSDateFormatter *f = [NSDateFormatter new];
@@ -61,65 +50,25 @@ static CFTypeRef repl_STCVFE(void *task, CFStringRef key, CFErrorRef **err) {
         if ([k isEqualToString:@"aps-environment"])
             return CFBridgingRetain(@"production");
     }
-    if (o_STCVFE) return o_STCVFE(task, key, (CFErrorRef *)err);
+    static int busy = 0;
+    if (o_STCVFE && o_STCVFE != repl_STCVFE && !busy) {
+        busy = 1;
+        CFTypeRef r = o_STCVFE(task, key, (CFErrorRef *)err);
+        busy = 0;
+        if (r) return r;
+    }
     return NULL;
 }
 
 static CFStringRef repl_STCSI(void *task, CFErrorRef **err) {
-    if (o_STCSI) {
+    static int busy = 0;
+    if (o_STCSI && o_STCSI != repl_STCSI && !busy) {
+        busy = 1;
         CFStringRef r = o_STCSI(task, (CFErrorRef *)err);
+        busy = 0;
         if (r) return r;
     }
     return (CFStringRef)CFBridgingRetain(@"com.dts.freefireth");
-}
-
-static void computeVis(void) {
-    if (gReady) return;
-    if (gBusy) return;
-    gBusy = 1;
-    int n = o_dyld_count ? (int)o_dyld_count() : 0;
-    if (n > 0) {
-        int *tmp = calloc(n + 1, sizeof(int));
-        int c = 0;
-        for (int i = 0; i < n; i++) {
-            const char *nm = o_dyld_name ? o_dyld_name((uint32_t)i) : NULL;
-            if (!nm) continue;
-            if (strstr(nm, "libnxs") || strstr(nm, "libsubstrate") ||
-                strstr(nm, "LoadControl") || strstr(nm, "CydiaSubstrate")) continue;
-            tmp[c++] = i;
-        }
-        gVisCount = c;
-        if (gVis) free(gVis);
-        gVis = tmp;
-        if (c > 0) gReady = 1;
-        say([NSString stringWithFormat:@"vis total=%d visiveis=%d", n, c]);
-    } else {
-        say(@"vis total=0 (tentativa)");
-    }
-    gBusy = 0;
-}
-
-static uint32_t repl_count(void) {
-    if (gBusy) return gReady ? (uint32_t)gVisCount : 0;
-    computeVis();
-    if (gReady) return (uint32_t)gVisCount;
-    return 0;
-}
-
-static const char *repl_name(uint32_t i) {
-    if (gBusy) return NULL;
-    computeVis();
-    if (!gReady) return NULL;
-    if (i >= (uint32_t)gVisCount) return NULL;
-    return o_dyld_name ? o_dyld_name((uint32_t)gVis[i]) : NULL;
-}
-
-static const void *repl_header(uint32_t i) {
-    if (gBusy) return NULL;
-    computeVis();
-    if (!gReady) return NULL;
-    if (i >= (uint32_t)gVisCount) return NULL;
-    return o_dyld_header ? o_dyld_header((uint32_t)gVis[i]) : NULL;
 }
 
 typedef struct { const void *rep; const void *orig; } nxs_pair_t;
@@ -128,16 +77,7 @@ __attribute__((used, section("__DATA,__interpose")))
 static const nxs_pair_t g_pairs[] = {
     { (const void *)repl_STCVFE, (const void *)SecTaskCopyValueForEntitlement },
     { (const void *)repl_STCSI, (const void *)SecTaskCopySigningIdentifier },
-    { (const void *)repl_count, (const void *)_dyld_image_count },
-    { (const void *)repl_name, (const void *)_dyld_get_image_name },
-    { (const void *)repl_header, (const void *)_dyld_get_image_header },
 };
-
-static void *dyldLookup(const char *sym) {
-    void *p = NULL;
-    _dyld_func_lookup(sym, &p);
-    return p;
-}
 
 static void resolveOriginals(void) {
     void *hs = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_NOW);
@@ -145,16 +85,12 @@ static void resolveOriginals(void) {
         o_STCVFE = (CFTypeRef (*)(void *, CFStringRef, CFErrorRef **))dlsym(hs, "SecTaskCopyValueForEntitlement");
         o_STCSI = (CFStringRef (*)(void *, CFErrorRef **))dlsym(hs, "SecTaskCopySigningIdentifier");
     }
-
-    o_dyld_count = (uint32_t (*)(void))dyldLookup("__dyld_image_count");
-    o_dyld_name = (const char *(*)(uint32_t))dyldLookup("__dyld_get_image_name");
-    o_dyld_header = (const void *(*)(uint32_t))dyldLookup("__dyld_get_image_header");
-
+    if (!o_STCVFE) o_STCVFE = (CFTypeRef (*)(void *, CFStringRef, CFErrorRef **))dlsym(RTLD_DEFAULT, "SecTaskCopyValueForEntitlement");
+    if (!o_STCSI) o_STCSI = (CFStringRef (*)(void *, CFErrorRef **))dlsym(RTLD_DEFAULT, "SecTaskCopySigningIdentifier");
     gHooked = (o_STCVFE != NULL);
-    say([NSString stringWithFormat:@"orig ent=%p cnt=%p nm=%p hd=%p recursao=%@",
-         o_STCVFE, o_dyld_count, o_dyld_name, o_dyld_header,
-         (o_dyld_count == (void *)repl_count ? @"SIM" : @"nao")]);
-    computeVis();
+    say([NSString stringWithFormat:@"constructor v1.9 sec ent=%p si=%p direto=%@",
+         o_STCVFE, o_STCSI,
+         ((o_STCVFE != (void *)repl_STCVFE) ? @"sim" : @"nao")]);
     if (gStatus) gStatus.text = [NSString stringWithFormat:@"bypass: %@", (gHooked ? @"on" : @"off")];
 }
 
@@ -231,7 +167,7 @@ static void attachToGame(void) {
 __attribute__((constructor)) static void entry(void) {
     gLogPath = [[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject]
         stringByAppendingPathComponent:@"nexus.log"];
-    say(@"constructor v1.8 func_lookup");
+    say(@"boot v1.9");
     resolveOriginals();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ attachToGame(); });
