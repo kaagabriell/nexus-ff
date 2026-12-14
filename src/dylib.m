@@ -72,20 +72,14 @@ static int rebindImage(void *hdr, const char **names, void **repls, void **origs
     if (!h || h->magic != MH_MAGIC_64) return 0;
     struct symtab_command *st = NULL;
     struct dysymtab_command *dys = NULL;
-    struct segment_command_64 *linkedit = NULL;
     uintptr_t cur = (uintptr_t)h + sizeof(struct mach_header_64);
     for (uint32_t i = 0; i < h->ncmds; i++) {
         struct load_command *lc = (struct load_command *)cur;
         if (lc->cmd == LC_SYMTAB) st = (struct symtab_command *)lc;
         else if (lc->cmd == LC_DYSYMTAB) dys = (struct dysymtab_command *)lc;
-        else if (lc->cmd == LC_SEGMENT_64) {
-            struct segment_command_64 *sc = (struct segment_command_64 *)lc;
-            if (strcmp(sc->segname, "__LINKEDIT") == 0) linkedit = sc;
-        }
         cur += lc->cmdsize;
     }
-    if (!st || !dys || !linkedit) return 0;
-    if (dys->nindirectsyms == 0) return 0;
+    if (!st || !dys || st->nsyms == 0 || dys->nindirectsyms == 0) return 0;
     intptr_t base = (intptr_t)h;
     struct nlist_64 *syms = (struct nlist_64 *)(base + st->symoff);
     char *strs = (char *)(base + st->stroff);
@@ -105,8 +99,11 @@ static int rebindImage(void *hdr, const char **names, void **repls, void **origs
                 uintptr_t start = base + s->offset;
                 size_t cnt = s->size / sizeof(void *);
                 for (size_t p = 0; p < cnt; p++) {
-                    uint32_t idx = ind[s->reserved1 + p];
+                    uint32_t ix = s->reserved1 + (uint32_t)p;
+                    if (ix >= dys->nindirectsyms) continue;
+                    uint32_t idx = ind[ix];
                     if ((idx & 0x80000000) || idx == 0x40000000 || idx == 0) continue;
+                    if (idx >= st->nsyms) continue;
                     const char *nm = strs + syms[idx].n_un.n_strx;
                     for (int j = 0; j < n; j++) {
                         if (!names[j] || strcmp(nm, names[j]) != 0) continue;
@@ -151,14 +148,14 @@ static uint32_t repl_count(void) {
 static const char *repl_name(uint32_t i) {
     computeVis();
     if (!gVis) return r_dyld_name ? r_dyld_name(i) : NULL;
-    if (i >= (uint32_t)gVisCount) return NULL;
+    if (i >= (uint32_t)gVisCount) return r_dyld_name ? r_dyld_name(i) : NULL;
     return r_dyld_name ? r_dyld_name((uint32_t)gVis[i]) : NULL;
 }
 
 static const void *repl_header(uint32_t i) {
     computeVis();
     if (!gVis) return r_dyld_header ? r_dyld_header(i) : NULL;
-    if (i >= (uint32_t)gVisCount) return NULL;
+    if (i >= (uint32_t)gVisCount) return r_dyld_header ? r_dyld_header(i) : NULL;
     return r_dyld_header ? r_dyld_header((uint32_t)gVis[i]) : NULL;
 }
 
@@ -175,25 +172,23 @@ static void installHooks(void) {
                       (void *)repl_STCVFE, (void *)repl_STCVFE};
     void *origs[5] = {NULL, NULL, NULL, NULL, NULL};
 
-    NSString *bp = [[NSBundle mainBundle] bundlePath];
-    uint32_t total = _dyld_image_count();
     int sum = 0;
+    uint32_t total = _dyld_image_count();
     for (uint32_t i = 0; i < total; i++) {
         const char *path = _dyld_get_image_name(i);
         if (!path) continue;
         NSString *p = [NSString stringWithUTF8String:path];
-        if (![p hasPrefix:bp]) continue;
+        if (i != 0 && ![p containsString:@"UnityFramework"]) continue;
+        say([NSString stringWithFormat:@"try %@", [p lastPathComponent]]);
         int r = rebindImage((void *)_dyld_get_image_header(i), names, repls, origs, 5);
-        if (r) {
-            sum += r;
-            say([NSString stringWithFormat:@"img %@ -> %d", [p lastPathComponent], r]);
-        }
+        sum += r;
+        say([NSString stringWithFormat:@"res %d", r]);
     }
     o_dyld_count = origs[0];
     o_dyld_name = origs[1];
     o_dyld_header = origs[2];
     o_STCVFE = origs[3];
-    say([NSString stringWithFormat:@"rebind total=%d ent=%p cnt=%p", sum, o_STCVFE, o_dyld_count]);
+    say([NSString stringWithFormat:@"total=%d ent=%p", sum, o_STCVFE]);
 
     gHooked = (sum > 0);
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -274,7 +269,7 @@ static void attachToGame(void) {
 __attribute__((constructor)) static void entry(void) {
     gLogPath = [[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject]
         stringByAppendingPathComponent:@"nexus.log"];
-    say(@"constructor v1.1 multi-image");
+    say(@"constructor v1.2");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         installHooks();
