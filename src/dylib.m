@@ -15,12 +15,15 @@ static UILabel *gStatus = nil;
 static BOOL gHooked = NO;
 
 static CFTypeRef (*o_STCVFE)(void *, CFStringRef, CFErrorRef **);
+static CFStringRef (*o_STCSI)(void *, CFErrorRef **);
 static uint32_t (*o_dyld_count)(void);
 static const char *(*o_dyld_name)(uint32_t);
 static const void *(*o_dyld_header)(uint32_t);
 
 static int *gVis = NULL;
 static int gVisCount = 0;
+static volatile int gBusy = 0;
+static volatile int gReady = 0;
 
 static void say(NSString *s) {
     NSDateFormatter *f = [NSDateFormatter new];
@@ -57,46 +60,64 @@ static CFTypeRef repl_STCVFE(void *task, CFStringRef key, CFErrorRef **err) {
         if ([k isEqualToString:@"aps-environment"])
             return CFBridgingRetain(@"production");
     }
-    return o_STCVFE ? o_STCVFE(task, key, (CFErrorRef *)err) : NULL;
+    if (o_STCVFE) return o_STCVFE(task, key, (CFErrorRef *)err);
+    return NULL;
 }
 
 static CFStringRef repl_STCSI(void *task, CFErrorRef **err) {
+    if (o_STCSI) {
+        CFStringRef r = o_STCSI(task, (CFErrorRef *)err);
+        if (r) return r;
+    }
     return (CFStringRef)CFBridgingRetain(@"com.dts.freefireth");
 }
 
 static void computeVis(void) {
-    if (gVis) return;
-    if (!o_dyld_count || !o_dyld_name) return;
-    int n = (int)o_dyld_count();
-    int *tmp = calloc(n + 1, sizeof(int));
-    int c = 0;
-    for (int i = 0; i < n; i++) {
-        const char *nm = o_dyld_name((uint32_t)i);
-        if (!nm) continue;
-        if (strstr(nm, "libnxs") || strstr(nm, "libsubstrate")) continue;
-        tmp[c++] = i;
+    if (gReady) return;
+    if (gBusy) return;
+    gBusy = 1;
+    int n = o_dyld_count ? (int)o_dyld_count() : 0;
+    if (n > 0) {
+        int *tmp = calloc(n + 1, sizeof(int));
+        int c = 0;
+        for (int i = 0; i < n; i++) {
+            const char *nm = o_dyld_name ? o_dyld_name((uint32_t)i) : NULL;
+            if (!nm) continue;
+            if (strstr(nm, "libnxs") || strstr(nm, "libsubstrate") ||
+                strstr(nm, "LoadControl") || strstr(nm, "CydiaSubstrate")) continue;
+            tmp[c++] = i;
+        }
+        gVisCount = c;
+        if (gVis) free(gVis);
+        gVis = tmp;
+        if (c > 0) gReady = 1;
+        say([NSString stringWithFormat:@"vis total=%d visiveis=%d", n, c]);
+    } else {
+        say(@"vis total=0 (tentativa)");
     }
-    gVisCount = c;
-    gVis = tmp;
+    gBusy = 0;
 }
 
 static uint32_t repl_count(void) {
+    if (gBusy) return gReady ? (uint32_t)gVisCount : 0;
     computeVis();
-    if (!gVis) return o_dyld_count ? o_dyld_count() : 0;
-    return (uint32_t)gVisCount;
+    if (gReady) return (uint32_t)gVisCount;
+    return 0;
 }
 
 static const char *repl_name(uint32_t i) {
+    if (gBusy) return NULL;
     computeVis();
-    if (!gVis) return o_dyld_name ? o_dyld_name(i) : NULL;
-    if (i >= (uint32_t)gVisCount) return o_dyld_name ? o_dyld_name(i) : NULL;
+    if (!gReady) return NULL;
+    if (i >= (uint32_t)gVisCount) return NULL;
     return o_dyld_name ? o_dyld_name((uint32_t)gVis[i]) : NULL;
 }
 
 static const void *repl_header(uint32_t i) {
+    if (gBusy) return NULL;
     computeVis();
-    if (!gVis) return o_dyld_header ? o_dyld_header(i) : NULL;
-    if (i >= (uint32_t)gVisCount) return o_dyld_header ? o_dyld_header(i) : NULL;
+    if (!gReady) return NULL;
+    if (i >= (uint32_t)gVisCount) return NULL;
     return o_dyld_header ? o_dyld_header((uint32_t)gVis[i]) : NULL;
 }
 
@@ -111,16 +132,32 @@ static const nxs_pair_t g_pairs[] = {
     { (const void *)repl_header, (const void *)_dyld_get_image_header },
 };
 
+static void *resolveIn(const char *path, const char *sym) {
+    void *h = dlopen(path, RTLD_NOW);
+    if (!h) return NULL;
+    return dlsym(h, sym);
+}
+
 static void resolveOriginals(void) {
-    o_STCVFE = (CFTypeRef (*)(void *, CFStringRef, CFErrorRef **))dlsym(RTLD_NEXT, "SecTaskCopyValueForEntitlement");
-    o_dyld_count = (uint32_t (*)(void))dlsym(RTLD_NEXT, "_dyld_image_count");
-    o_dyld_name = (const char *(*)(uint32_t))dlsym(RTLD_NEXT, "_dyld_get_image_name");
-    o_dyld_header = (const void *(*)(uint32_t))dlsym(RTLD_NEXT, "_dyld_get_image_header");
-    gHooked = (o_STCVFE != NULL);
-    say([NSString stringWithFormat:@"orig ent=%p cnt=%p nm=%p", o_STCVFE, o_dyld_count, o_dyld_name]);
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (gStatus) gStatus.text = [NSString stringWithFormat:@"bypass: %@", (gHooked ? @"on" : @"off")];
-    });
+    o_STCVFE = (CFTypeRef (*)(void *, CFStringRef, CFErrorRef **))
+        resolveIn("/System/Library/Frameworks/Security.framework/Security", "SecTaskCopyValueForEntitlement");
+    o_STCSI = (CFStringRef (*)(void *, CFErrorRef **))
+        resolveIn("/System/Library/Frameworks/Security.framework/Security", "SecTaskCopySigningIdentifier");
+    if (!o_STCVFE) o_STCVFE = (CFTypeRef (*)(void *, CFStringRef, CFErrorRef **))dlsym(RTLD_NEXT, "SecTaskCopyValueForEntitlement");
+
+    o_dyld_count = (uint32_t (*)(void))resolveIn("/usr/lib/system/libdyld.dylib", "_dyld_image_count");
+    o_dyld_name = (const char *(*)(uint32_t))resolveIn("/usr/lib/system/libdyld.dylib", "_dyld_get_image_name");
+    o_dyld_header = (const void *(*)(uint32_t))resolveIn("/usr/lib/system/libdyld.dylib", "_dyld_get_image_header");
+    if (!o_dyld_count) o_dyld_count = (uint32_t (*)(void))dlsym(RTLD_NEXT, "_dyld_image_count");
+    if (!o_dyld_name) o_dyld_name = (const char *(*)(uint32_t))dlsym(RTLD_NEXT, "_dyld_get_image_name");
+    if (!o_dyld_header) o_dyld_header = (const void *(*)(uint32_t))dlsym(RTLD_NEXT, "_dyld_get_image_header");
+
+    gHooked = (o_STCVFE != NULL && o_STCVFE != (void *)repl_STCVFE);
+    say([NSString stringWithFormat:@"orig ent=%p cnt=%p nm=%p hd=%p recursao=%@",
+         o_STCVFE, o_dyld_count, o_dyld_name, o_dyld_header,
+         (o_dyld_count == (void *)repl_count ? @"SIM" : @"nao")]);
+    computeVis();
+    if (gStatus) gStatus.text = [NSString stringWithFormat:@"bypass: %@", (gHooked ? @"on" : @"off")];
 }
 
 static void buildPanel(void) {
@@ -196,10 +233,8 @@ static void attachToGame(void) {
 __attribute__((constructor)) static void entry(void) {
     gLogPath = [[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject]
         stringByAppendingPathComponent:@"nexus.log"];
-    say(@"constructor v1.6 interpose");
+    say(@"constructor v1.7 handles");
+    resolveOriginals();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        resolveOriginals();
-        attachToGame();
-    });
+                   dispatch_get_main_queue(), ^{ attachToGame(); });
 }
