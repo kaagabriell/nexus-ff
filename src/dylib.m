@@ -3,6 +3,7 @@
 #import <dlfcn.h>
 #import <Security/Security.h>
 #import <string.h>
+#import <errno.h>
 #import <mach-o/dyld.h>
 #import <mach/vm_map.h>
 #import <libkern/OSCacheControl.h>
@@ -117,10 +118,15 @@ static void *makeTramp(void *target) {
 
 static BOOL patchJump(void *target, void *repl) {
     if (!target || !repl) return NO;
-    kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)((uintptr_t)target & ~0xFFF),
-                                  0x4000, false,
-                                  VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY | VM_PROT_EXECUTE);
-    if (kr != KERN_SUCCESS) return NO;
+    uintptr_t page = (uintptr_t)target & ~(uintptr_t)0xFFF;
+    kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)page, 0x4000, false,
+                                  VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+    if (kr != KERN_SUCCESS) {
+        errno = 0;
+        int mr = mprotect((void *)page, 0x4000, PROT_READ | PROT_WRITE | PROT_EXEC);
+        say([NSString stringWithFormat:@"prot kr=%d mp=%d e=%d", kr, mr, errno]);
+        if (mr != 0) return NO;
+    }
     uint32_t *t = (uint32_t *)target;
     t[0] = 0x58000050;
     t[1] = 0xD61F0200;
@@ -227,7 +233,7 @@ static void attachToGame(void) {
 __attribute__((constructor)) static void entry(void) {
     gLogPath = [[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject]
         stringByAppendingPathComponent:@"nexus.log"];
-    say(@"constructor v1.3 patch");
+    say(@"constructor v1.4 prot");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         installHooks();
