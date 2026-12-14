@@ -3,9 +3,7 @@
 #import <dlfcn.h>
 #import <Security/Security.h>
 #import <string.h>
-#import <mach/vm_map.h>
-#import <libkern/OSCacheControl.h>
-#import <sys/mman.h>
+#import <mach-o/dyld.h>
 
 static NSString *gLogPath = nil;
 static UIView *gHost = nil;
@@ -13,8 +11,13 @@ static UIView *gPanel = nil;
 static UILabel *gStatus = nil;
 static BOOL gHooked = NO;
 
-static void *r_STCVFE = NULL;
 static CFTypeRef (*o_STCVFE)(void *, CFStringRef, CFErrorRef **);
+static uint32_t (*o_dyld_count)(void);
+static const char *(*o_dyld_name)(uint32_t);
+static const void *(*o_dyld_header)(uint32_t);
+
+static int *gVis = NULL;
+static int gVisCount = 0;
 
 static void say(NSString *s) {
     NSDateFormatter *f = [NSDateFormatter new];
@@ -54,59 +57,66 @@ static CFTypeRef repl_STCVFE(void *task, CFStringRef key, CFErrorRef **err) {
     return o_STCVFE ? o_STCVFE(task, key, err) : NULL;
 }
 
-static BOOL isPcRelative(uint32_t *p) {
-    for (int i = 0; i < 4; i++) {
-        uint32_t v = p[i];
-        if ((v & 0x9F000000) == 0x90000000) return YES;
-        if ((v & 0x9F000000) == 0x10000000) return YES;
-        if ((v & 0xFC000000) == 0x14000000) return YES;
-        if ((v & 0xFC000000) == 0x94000000) return YES;
-        if ((v & 0xFF000000) == 0x18000000) return YES;
-        if ((v & 0x7E000000) == 0x34000000) return YES;
+static CFStringRef repl_STCSI(void *task, CFErrorRef **err) {
+    return (CFStringRef)CFBridgingRetain(@"com.dts.freefireth");
+}
+
+static void computeVis(void) {
+    if (gVis) return;
+    if (!o_dyld_count || !o_dyld_name) return;
+    int n = (int)o_dyld_count();
+    int *tmp = calloc(n + 1, sizeof(int));
+    int c = 0;
+    for (int i = 0; i < n; i++) {
+        const char *nm = o_dyld_name((uint32_t)i);
+        if (!nm) continue;
+        if (strstr(nm, "libnxs") || strstr(nm, "libsubstrate")) continue;
+        tmp[c++] = i;
     }
-    return NO;
+    gVisCount = c;
+    gVis = tmp;
 }
 
-static void *makeTramp(void *target) {
-    if (isPcRelative((uint32_t *)target)) return NULL;
-    uint32_t *page = mmap(NULL, 0x4000, PROT_READ | PROT_WRITE | PROT_EXEC,
-                          MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (page == MAP_FAILED) return NULL;
-    memcpy(page, target, 16);
-    page[4] = 0x58000050;
-    page[5] = 0xD61F0200;
-    *(void **)(page + 6) = (void *)((uintptr_t)target + 16);
-    sys_icache_invalidate(page, 32);
-    return page;
+static uint32_t repl_count(void) {
+    computeVis();
+    if (!gVis) return o_dyld_count ? o_dyld_count() : 0;
+    return (uint32_t)gVisCount;
 }
 
-static BOOL patchJump(void *target, void *repl) {
-    if (!target || !repl) return NO;
-    uintptr_t page = (uintptr_t)target & ~(uintptr_t)0xFFF;
-    kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)page, 0x4000, false,
-                                  VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-    if (kr != KERN_SUCCESS) return NO;
-    uint32_t *t = (uint32_t *)target;
-    t[0] = 0x58000050;
-    t[1] = 0xD61F0200;
-    *(void **)(t + 2) = repl;
-    sys_icache_invalidate(target, 16);
-    return YES;
+static const char *repl_name(uint32_t i) {
+    computeVis();
+    if (!gVis) return o_dyld_name ? o_dyld_name(i) : NULL;
+    if (i >= (uint32_t)gVisCount) return o_dyld_name ? o_dyld_name(i) : NULL;
+    return o_dyld_name ? o_dyld_name((uint32_t)gVis[i]) : NULL;
 }
 
-static void installHooks(void) {
-    if (gHooked) return;
-    void *p = dlsym(RTLD_DEFAULT, "SecTaskCopyValueForEntitlement");
-    if (!p) { say(@"SecTask ausente"); return; }
-    void *tr = makeTramp(p);
-    if (!tr) { say(@"SecTask tramp inseguro"); return; }
-    if (!patchJump(p, (void *)repl_STCVFE)) { say(@"SecTask patch falhou"); return; }
-    r_STCVFE = p;
-    o_STCVFE = (CFTypeRef (*)(void *, CFStringRef, CFErrorRef **))tr;
-    gHooked = YES;
-    say(@"bypass instalado");
+static const void *repl_header(uint32_t i) {
+    computeVis();
+    if (!gVis) return o_dyld_header ? o_dyld_header(i) : NULL;
+    if (i >= (uint32_t)gVisCount) return o_dyld_header ? o_dyld_header(i) : NULL;
+    return o_dyld_header ? o_dyld_header((uint32_t)gVis[i]) : NULL;
+}
+
+typedef struct { const void *rep; const void *orig; } nxs_pair_t;
+
+__attribute__((used, section("__DATA,__interpose")))
+static const nxs_pair_t g_pairs[] = {
+    { (const void *)repl_STCVFE, (const void *)SecTaskCopyValueForEntitlement },
+    { (const void *)repl_STCSI, (const void *)SecTaskCopySigningIdentifier },
+    { (const void *)repl_count, (const void *)_dyld_image_count },
+    { (const void *)repl_name, (const void *)_dyld_get_image_name },
+    { (const void *)repl_header, (const void *)_dyld_get_image_header },
+};
+
+static void resolveOriginals(void) {
+    o_STCVFE = (CFTypeRef (*)(void *, CFStringRef, CFErrorRef **))dlsym(RTLD_NEXT, "SecTaskCopyValueForEntitlement");
+    o_dyld_count = (uint32_t (*)(void))dlsym(RTLD_NEXT, "_dyld_image_count");
+    o_dyld_name = (const char *(*)(uint32_t))dlsym(RTLD_NEXT, "_dyld_get_image_name");
+    o_dyld_header = (const void *(*)(uint32_t))dlsym(RTLD_NEXT, "_dyld_get_image_header");
+    gHooked = (o_STCVFE != NULL);
+    say([NSString stringWithFormat:@"orig ent=%p cnt=%p nm=%p", o_STCVFE, o_dyld_count, o_dyld_name]);
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (gStatus) gStatus.text = @"bypass: on";
+        if (gStatus) gStatus.text = [NSString stringWithFormat:@"bypass: %@", (gHooked ? @"on" : @"off")];
     });
 }
 
@@ -183,10 +193,10 @@ static void attachToGame(void) {
 __attribute__((constructor)) static void entry(void) {
     gLogPath = [[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject]
         stringByAppendingPathComponent:@"nexus.log"];
-    say(@"constructor v1.5");
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+    say(@"constructor v1.6 interpose");
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        installHooks();
+        resolveOriginals();
         attachToGame();
     });
 }
