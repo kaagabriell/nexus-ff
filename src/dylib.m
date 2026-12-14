@@ -7,6 +7,7 @@
 
 extern CFTypeRef SecTaskCopyValueForEntitlement(void *task, CFStringRef entitlement, CFErrorRef *error);
 extern CFStringRef SecTaskCopySigningIdentifier(void *task, CFErrorRef *error);
+extern void _dyld_func_lookup(const char *name, void **addr);
 
 static NSString *gLogPath = nil;
 static UIView *gHost = nil;
@@ -132,27 +133,24 @@ static const nxs_pair_t g_pairs[] = {
     { (const void *)repl_header, (const void *)_dyld_get_image_header },
 };
 
-static void *resolveIn(const char *path, const char *sym) {
-    void *h = dlopen(path, RTLD_NOW);
-    if (!h) return NULL;
-    return dlsym(h, sym);
+static void *dyldLookup(const char *sym) {
+    void *p = NULL;
+    _dyld_func_lookup(sym, &p);
+    return p;
 }
 
 static void resolveOriginals(void) {
-    o_STCVFE = (CFTypeRef (*)(void *, CFStringRef, CFErrorRef **))
-        resolveIn("/System/Library/Frameworks/Security.framework/Security", "SecTaskCopyValueForEntitlement");
-    o_STCSI = (CFStringRef (*)(void *, CFErrorRef **))
-        resolveIn("/System/Library/Frameworks/Security.framework/Security", "SecTaskCopySigningIdentifier");
-    if (!o_STCVFE) o_STCVFE = (CFTypeRef (*)(void *, CFStringRef, CFErrorRef **))dlsym(RTLD_NEXT, "SecTaskCopyValueForEntitlement");
+    void *hs = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_NOW);
+    if (hs) {
+        o_STCVFE = (CFTypeRef (*)(void *, CFStringRef, CFErrorRef **))dlsym(hs, "SecTaskCopyValueForEntitlement");
+        o_STCSI = (CFStringRef (*)(void *, CFErrorRef **))dlsym(hs, "SecTaskCopySigningIdentifier");
+    }
 
-    o_dyld_count = (uint32_t (*)(void))resolveIn("/usr/lib/system/libdyld.dylib", "_dyld_image_count");
-    o_dyld_name = (const char *(*)(uint32_t))resolveIn("/usr/lib/system/libdyld.dylib", "_dyld_get_image_name");
-    o_dyld_header = (const void *(*)(uint32_t))resolveIn("/usr/lib/system/libdyld.dylib", "_dyld_get_image_header");
-    if (!o_dyld_count) o_dyld_count = (uint32_t (*)(void))dlsym(RTLD_NEXT, "_dyld_image_count");
-    if (!o_dyld_name) o_dyld_name = (const char *(*)(uint32_t))dlsym(RTLD_NEXT, "_dyld_get_image_name");
-    if (!o_dyld_header) o_dyld_header = (const void *(*)(uint32_t))dlsym(RTLD_NEXT, "_dyld_get_image_header");
+    o_dyld_count = (uint32_t (*)(void))dyldLookup("__dyld_image_count");
+    o_dyld_name = (const char *(*)(uint32_t))dyldLookup("__dyld_get_image_name");
+    o_dyld_header = (const void *(*)(uint32_t))dyldLookup("__dyld_get_image_header");
 
-    gHooked = (o_STCVFE != NULL && o_STCVFE != (void *)repl_STCVFE);
+    gHooked = (o_STCVFE != NULL);
     say([NSString stringWithFormat:@"orig ent=%p cnt=%p nm=%p hd=%p recursao=%@",
          o_STCVFE, o_dyld_count, o_dyld_name, o_dyld_header,
          (o_dyld_count == (void *)repl_count ? @"SIM" : @"nao")]);
@@ -233,7 +231,7 @@ static void attachToGame(void) {
 __attribute__((constructor)) static void entry(void) {
     gLogPath = [[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject]
         stringByAppendingPathComponent:@"nexus.log"];
-    say(@"constructor v1.7 handles");
+    say(@"constructor v1.8 func_lookup");
     resolveOriginals();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ attachToGame(); });
