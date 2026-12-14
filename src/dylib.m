@@ -13,12 +13,12 @@ static BOOL gHooked = NO;
 static CFTypeRef (*r_STCVFE)(void *, CFStringRef, CFErrorRef **);
 static uint32_t (*r_dyld_count)(void);
 static const char *(*r_dyld_name)(uint32_t);
-static const void *(*r_dyld_header)(void);
+static const void *(*r_dyld_header)(uint32_t);
 
 static CFTypeRef (*o_STCVFE)(void *, CFStringRef, CFErrorRef **);
 static uint32_t (*o_dyld_count)(void);
 static const char *(*o_dyld_name)(uint32_t);
-static const void *(*o_dyld_header)(void);
+static const void *(*o_dyld_header)(uint32_t);
 
 static int *gVis = NULL;
 static int gVisCount = 0;
@@ -203,7 +203,7 @@ static void attachToGame(void) {
 __attribute__((constructor)) static void entry(void) {
     gLogPath = [[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject]
         stringByAppendingPathComponent:@"nexus.log"];
-    say(@"constructor v0.8");
+    say(@"constructor v0.9");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         installHooks();
