@@ -11,16 +11,14 @@ static UILabel *gStatus = nil;
 static BOOL gHooked = NO;
 
 static CFTypeRef (*r_STCVFE)(void *, CFStringRef, CFErrorRef **);
-static CFStringRef (*r_STCSI)(void *, CFErrorRef **);
 static uint32_t (*r_dyld_count)(void);
 static const char *(*r_dyld_name)(uint32_t);
-static const void *(*r_dyld_header)(uint32_t);
+static const void *(*r_dyld_header)(void);
 
 static CFTypeRef (*o_STCVFE)(void *, CFStringRef, CFErrorRef **);
-static CFStringRef (*o_STCSI)(void *, CFErrorRef **);
 static uint32_t (*o_dyld_count)(void);
 static const char *(*o_dyld_name)(uint32_t);
-static const void *(*o_dyld_header)(uint32_t);
+static const void *(*o_dyld_header)(void);
 
 static int *gVis = NULL;
 static int gVisCount = 0;
@@ -63,10 +61,6 @@ static CFTypeRef repl_STCVFE(void *task, CFStringRef key, CFErrorRef **err) {
     if (o_STCVFE) return o_STCVFE(task, key, err);
     if (r_STCVFE) return r_STCVFE(task, key, err);
     return NULL;
-}
-
-static CFStringRef repl_STCSI(void *task, CFErrorRef **err) {
-    return (CFStringRef)CFBridgingRetain(@"com.dts.freefireth");
 }
 
 static void computeVis(void) {
@@ -113,21 +107,21 @@ static void installHooks(void) {
         if (s) ms = dlsym(s, "MSHookFunction");
     }
     if (!ms) { say(@"MSHookFunction ausente"); return; }
+    say([NSString stringWithFormat:@"MSHookFunction=%p", ms]);
     typedef void (*FnHook)(void *, void *, void **);
     FnHook hook = (FnHook)ms;
 
-    r_STCVFE = dlsym(RTLD_DEFAULT, "SecTaskCopyValueForEntitlement");
-    r_STCSI = dlsym(RTLD_DEFAULT, "SecTaskCopySigningIdentifier");
     r_dyld_count = dlsym(RTLD_DEFAULT, "_dyld_image_count");
     r_dyld_name = dlsym(RTLD_DEFAULT, "_dyld_get_image_name");
     r_dyld_header = dlsym(RTLD_DEFAULT, "_dyld_get_image_header");
-    say(@"ponteiros reais resolvidos");
+    r_STCVFE = dlsym(RTLD_DEFAULT, "SecTaskCopyValueForEntitlement");
+    say([NSString stringWithFormat:@"cnt=%p nm=%p hdr=%p ent=%p",
+         r_dyld_count, r_dyld_name, r_dyld_header, r_STCVFE]);
 
-    if (r_STCVFE) { say(@"hook entitlements..."); hook(r_STCVFE, (void *)repl_STCVFE, (void **)&o_STCVFE); say(@"ok"); }
-    if (r_STCSI) { say(@"hook signing..."); hook(r_STCSI, (void *)repl_STCSI, (void **)&o_STCSI); say(@"ok"); }
-    if (r_dyld_count) { say(@"hook count..."); hook(r_dyld_count, (void *)repl_count, (void **)&o_dyld_count); say(@"ok"); }
-    if (r_dyld_name) { say(@"hook name..."); hook(r_dyld_name, (void *)repl_name, (void **)&o_dyld_name); say(@"ok"); }
-    if (r_dyld_header) { say(@"hook header..."); hook(r_dyld_header, (void *)repl_header, (void **)&o_dyld_header); say(@"ok"); }
+    if (r_dyld_count) { say(@"hook count..."); hook(r_dyld_count, (void *)repl_count, (void **)&o_dyld_count); say(@"count ok"); }
+    if (r_dyld_name) { say(@"hook name..."); hook(r_dyld_name, (void *)repl_name, (void **)&o_dyld_name); say(@"name ok"); }
+    if (r_dyld_header) { say(@"hook header..."); hook(r_dyld_header, (void *)repl_header, (void **)&o_dyld_header); say(@"header ok"); }
+    if (r_STCVFE) { say(@"hook ent..."); hook(r_STCVFE, (void *)repl_STCVFE, (void **)&o_STCVFE); say(@"ent ok"); }
 
     gHooked = YES;
     say(@"hooks concluidos");
@@ -209,7 +203,7 @@ static void attachToGame(void) {
 __attribute__((constructor)) static void entry(void) {
     gLogPath = [[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject]
         stringByAppendingPathComponent:@"nexus.log"];
-    say(@"constructor v0.7");
+    say(@"constructor v0.8");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         installHooks();
