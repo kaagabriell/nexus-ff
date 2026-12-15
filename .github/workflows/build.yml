@@ -28,14 +28,17 @@ jobs:
           clang -target arm64-apple-ios14.0 -c stub.c -o stub.o
           ld64.lld -dylib -arch arm64 -platform_version ios 14.0 14.0 \
             -install_name /usr/lib/libSystem.B.dylib stub.o -o libstub/libSystem.dylib
-      - name: build dylib
+      - name: compile
         run: |
           SDK=$(cat sdkpath)
-          clang -target arm64-apple-ios14.0 -dynamiclib -fobjc-arc -nostdlib \
-            -isysroot "$SDK" -Llibstub -lSystem \
-            -Wl,-undefined,dynamic_lookup \
+          clang -target arm64-apple-ios14.0 -fobjc-arc -isysroot "$SDK" \
+            -c src/dylib.m -o dylib.o
+      - name: link
+        run: |
+          ld64.lld -dylib -arch arm64 -platform_version ios 14.0 14.0 \
             -install_name @executable_path/Frameworks/libnxs.dylib \
-            src/dylib.m -o libnxs.dylib
+            -Llibstub -lSystem -undefined dynamic_lookup \
+            dylib.o -o libnxs.dylib
       - name: verify
         run: |
           llvm-otool -l libnxs.dylib | grep -q libSystem
