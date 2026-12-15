@@ -1,4 +1,4 @@
-// NEXUS v3.9
+// NEXUS v4.0
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -13,8 +13,9 @@
 #import <stdarg.h>
 #import <string.h>
 #import <stdlib.h>
+#import <dirent.h>
 
-#define NXS_VER "3.9"
+#define NXS_VER "4.0"
 #define UFSPAN  0x80000000ULL
 #define TAB_W   54
 #define TAB_H   26
@@ -40,6 +41,19 @@ static void ui_status(const char *fmt, ...) {
     va_list a; va_start(a, fmt);
     char buf[160]; vsnprintf(buf, sizeof buf, fmt, a); va_end(a);
     if (g_stat) g_stat.text = [NSString stringWithUTF8String:buf];
+}
+
+static int cnt(const char *d) {
+    DIR *p = opendir(d);
+    if (!p) return -1;
+    int n = 0;
+    struct dirent *e;
+    while ((e = readdir(p))) {
+        if (e->d_name[0] == '.') continue;
+        n++;
+    }
+    closedir(p);
+    return n;
 }
 
 // ---------------- SC_Info / integrity spoof ----------------
@@ -441,10 +455,13 @@ static CGFloat g_x = 10, g_y = 58;
 
 __attribute__((constructor))
 static void nxs_entry(void) {
-    nxs_log("=== NEXUS v" NXS_VER " ===");
     NSString *bp = [[NSBundle mainBundle] bundlePath];
     snprintf(g_scd, sizeof g_scd, "%s/nxs_scd", [bp UTF8String]);
-    nxs_log("scd=%s ok=%d", g_scd, o_access ? (o_access(g_scd, F_OK) == 0) : -1);
+    char doc[512];
+    snprintf(doc, sizeof doc, "%s/Documents/scd", [NSHomeDirectory() UTF8String]);
+    nxs_log("=== NEXUS v" NXS_VER " ===");
+    nxs_log("scd=%s n=%d", g_scd, cnt(g_scd));
+    nxs_log("docscd=%s n=%d", doc, cnt(doc));
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
                    dispatch_get_main_queue(), ^{
         [[NXS shared] build];
