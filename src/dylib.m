@@ -1,4 +1,4 @@
-// NEXUS v4.1
+// NEXUS v4.2
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -15,7 +15,7 @@
 #import <stdlib.h>
 #import <dirent.h>
 
-#define NXS_VER "4.1"
+#define NXS_VER "4.2"
 #define UFSPAN  0x80000000ULL
 #define TAB_W   54
 #define TAB_H   26
@@ -63,13 +63,22 @@ static void log_prov(void) {
              [[[NSBundle mainBundle] bundlePath] UTF8String]);
     FILE *f = fopen(p, "rb");
     if (!f) { nxs_log("prov MISS"); return; }
-    static char b[16384];
-    size_t r = fread(b, 1, sizeof b - 1, f);
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    nxs_log("prov sz=%ld", sz);
+    if (sz <= 0 || sz > 1048576) { fclose(f); return; }
+    char *b = malloc((size_t)sz + 1);
+    if (!b) { fclose(f); return; }
+    size_t r = fread(b, 1, (size_t)sz, f);
     fclose(f);
     b[r] = 0;
     char *t = strstr(b, "TeamIdentifier");
-    if (t) nxs_log("prov team %.40s", t + 14);
+    if (t) nxs_log("prov team %.60s", t + 14);
     else nxs_log("prov sem team");
+    char *e = strstr(b, "ExpirationDate");
+    if (e) nxs_log("prov exp %.30s", e + 16);
+    free(b);
 }
 
 // ---------------- SC_Info / integrity spoof ----------------
