@@ -9,7 +9,18 @@ jobs:
       - name: toolchain
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clang lld llvm
+          sudo apt-get install -y -qq clang lld llvm git
+      - name: sdk
+        run: |
+          set -e
+          ok=0
+          for R in https://github.com/theos/sdks https://github.com/xybp888/iOS-SDKs; do
+            if git clone --depth 1 "$R" sdk 2>/dev/null; then ok=1; break; fi
+            rm -rf sdk
+          done
+          test "$ok" = "1"
+          ls -d sdk/iPhoneOS*.sdk | sort -V | tail -1 > sdkpath
+          echo "SDK=$(cat sdkpath)"
       - name: stub libSystem
         run: |
           mkdir -p libstub
@@ -19,14 +30,17 @@ jobs:
             -install_name /usr/lib/libSystem.B.dylib stub.o -o libstub/libSystem.dylib
       - name: build dylib
         run: |
+          SDK=$(cat sdkpath)
           clang -target arm64-apple-ios14.0 -dynamiclib -fobjc-arc -nostdlib \
-            -Wl,-undefined,dynamic_lookup -Llibstub -lSystem \
+            -isysroot "$SDK" -Llibstub -lSystem \
+            -Wl,-undefined,dynamic_lookup \
             -install_name @executable_path/Frameworks/libnxs.dylib \
             src/dylib.m -o libnxs.dylib
       - name: verify
         run: |
           llvm-otool -l libnxs.dylib | grep -q libSystem
           llvm-otool -l libnxs.dylib | grep -q libnxs.dylib
+          llvm-otool -l libnxs.dylib | grep -c LC_LOAD_DYLIB
           echo DEP_OK
       - uses: actions/upload-artifact@v4
         with:
