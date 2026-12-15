@@ -1,4 +1,4 @@
-// NEXUS v3.1
+// NEXUS v3.2
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -13,7 +13,7 @@
 #import <string.h>
 #import <stdlib.h>
 
-#define NXS_VER "3.1"
+#define NXS_VER "3.2"
 #define UFSPAN  0x80000000ULL
 
 static int g_on = 1;
@@ -142,17 +142,43 @@ static const struct { const void *r; const void *o; } nxs_ipo[] = {
     {(const void *)nxs_csops,     (const void *)&o_csops},
 };
 
-// ---------------- il2cpp ----------------
+// ---------------- il2cpp por dlsym ----------------
 
-extern void *il2cpp_domain_get(void);
-extern void **il2cpp_domain_get_assemblies(void *d, size_t *n);
-extern void *il2cpp_assembly_get_image(void *a);
-extern const char *il2cpp_image_get_name(void *img);
-extern size_t il2cpp_image_get_class_count(void *img);
-extern void *il2cpp_image_get_class(void *img, size_t i);
-extern const char *il2cpp_class_get_name(void *k);
-extern void *il2cpp_class_get_methods(void *k, void **it);
-extern const char *il2cpp_method_get_name(void *m);
+static void *(*f_domain_get)(void);
+static void **(*f_domain_get_assemblies)(void *, size_t *);
+static void *(*f_assembly_get_image)(void *);
+static const char *(*f_image_get_name)(void *);
+static size_t (*f_image_get_class_count)(void *);
+static void *(*f_image_get_class)(void *, size_t);
+static const char *(*f_class_get_name)(void *);
+static void *(*f_class_get_methods)(void *, void **);
+static const char *(*f_method_get_name)(void *);
+
+static int syms(void) {
+    int miss = 0;
+    struct { const char *n; void **p; } t[] = {
+        {"il2cpp_domain_get",              (void **)&f_domain_get},
+        {"il2cpp_domain_get_assemblies",   (void **)&f_domain_get_assemblies},
+        {"il2cpp_assembly_get_image",      (void **)&f_assembly_get_image},
+        {"il2cpp_image_get_name",          (void **)&f_image_get_name},
+        {"il2cpp_image_get_class_count",   (void **)&f_image_get_class_count},
+        {"il2cpp_image_get_class",         (void **)&f_image_get_class},
+        {"il2cpp_class_get_name",          (void **)&f_class_get_name},
+        {"il2cpp_class_get_methods",       (void **)&f_class_get_methods},
+        {"il2cpp_method_get_name",         (void **)&f_method_get_name},
+    };
+    for (size_t i = 0; i < sizeof t / sizeof t[0]; i++) {
+        *t[i].p = dlsym(RTLD_DEFAULT, t[i].n);
+        nxs_log("SYM %s %s", t[i].n, *t[i].p ? "ok" : "MISS");
+        if (!*t[i].p && strcmp(t[i].n, "il2cpp_method_get_name") != 0) miss++;
+    }
+    return miss;
+}
+
+static const char *mi_name(void *m) {
+    if (f_method_get_name) return f_method_get_name(m);
+    return *(const char **)((char *)m + 0x10);
+}
 
 static void *g_mi_hs, *g_mi_find, *g_mi_neck, *g_mi_nohs;
 static uintptr_t g_off[8][64];
@@ -171,29 +197,29 @@ static void do_scan(void) {
     memset(g_nd, 0, sizeof g_nd);
     memset(g_inr, 0, sizeof g_inr);
     g_total = 0;
+    if (syms() > 0) { nxs_log("syms insuf"); return; }
     Dl_info di;
-    if (dladdr((void *)il2cpp_domain_get, &di)) g_ufbase = (uintptr_t)di.dli_fbase;
-    nxs_log("BASE ufw=%p sym=%p span=%llx",
-            (void *)g_ufbase, (void *)il2cpp_domain_get, UFSPAN);
-    void *dom = il2cpp_domain_get();
+    if (f_domain_get && dladdr((void *)f_domain_get, &di)) g_ufbase = (uintptr_t)di.dli_fbase;
+    nxs_log("BASE ufw=%p span=%llx", (void *)g_ufbase, UFSPAN);
+    void *dom = f_domain_get();
     if (!dom) { nxs_log("res dom null"); return; }
     size_t n = 0;
-    void **asms = il2cpp_domain_get_assemblies(dom, &n);
+    void **asms = f_domain_get_assemblies(dom, &n);
     nxs_log("res inicio asm=%zu", n);
     for (size_t i = 0; i < n; i++) {
-        void *img = il2cpp_assembly_get_image(asms[i]);
+        void *img = f_assembly_get_image(asms[i]);
         if (!img) continue;
-        const char *iname = il2cpp_image_get_name(img);
+        const char *iname = f_image_get_name ? f_image_get_name(img) : "?";
         if (!iname) iname = "?";
-        size_t cc = il2cpp_image_get_class_count(img);
+        size_t cc = f_image_get_class_count(img);
         for (size_t c = 0; c < cc; c++) {
-            void *k = il2cpp_image_get_class(img, c);
+            void *k = f_image_get_class(img, c);
             if (!k) continue;
-            const char *kn = il2cpp_class_get_name(k);
+            const char *kn = f_class_get_name ? f_class_get_name(k) : "?";
             if (!kn) kn = "?";
             void *it = NULL, *m;
-            while ((m = il2cpp_class_get_methods(k, &it))) {
-                const char *mn = il2cpp_method_get_name(m);
+            while ((m = f_class_get_methods(k, &it))) {
+                const char *mn = mi_name(m);
                 if (!mn || !kw(mn)) continue;
                 nxs_log("RES %s ::%s(%s) -> %p", iname, kn, mn, m);
                 g_total++;
@@ -354,7 +380,6 @@ static void nxs_entry(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
                    dispatch_get_main_queue(), ^{
         [[NXS shared] build];
-        void *p = dlsym(RTLD_DEFAULT, "il2cpp_domain_get");
-        nxs_log("il2cpp %s %p", p ? "ok" : "fail", p);
+        nxs_log("dlsym probe %p", dlsym(RTLD_DEFAULT, "il2cpp_domain_get"));
     });
 }
