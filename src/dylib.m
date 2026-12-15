@@ -1,4 +1,4 @@
-// NEXUS v3.3
+// NEXUS v3.4
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -14,10 +14,12 @@
 #import <string.h>
 #import <stdlib.h>
 
-#define NXS_VER "3.3"
+#define NXS_VER "3.4"
 #define UFSPAN  0x80000000ULL
 
 static int g_on = 1;
+static UIView *g_panel;
+static UILabel *g_stat;
 
 static void nxs_log(const char *fmt, ...) {
     va_list a; va_start(a, fmt);
@@ -27,6 +29,12 @@ static void nxs_log(const char *fmt, ...) {
     if (!f) return;
     fprintf(f, "%s\n", buf);
     fclose(f);
+}
+
+static void ui_status(const char *fmt, ...) {
+    va_list a; va_start(a, fmt);
+    char buf[160]; vsnprintf(buf, sizeof buf, fmt, a); va_end(a);
+    if (g_stat) g_stat.text = [NSString stringWithUTF8String:buf];
 }
 
 // ---------------- SC_Info / integrity spoof ----------------
@@ -198,15 +206,17 @@ static void do_scan(void) {
     memset(g_nd, 0, sizeof g_nd);
     memset(g_inr, 0, sizeof g_inr);
     g_total = 0;
-    if (syms() > 0) { nxs_log("syms insuf"); return; }
+    ui_status("syms...");
+    if (syms() > 0) { nxs_log("syms insuf"); ui_status("syms insuf"); return; }
     Dl_info di;
     if (f_domain_get && dladdr((void *)f_domain_get, &di)) g_ufbase = (uintptr_t)di.dli_fbase;
     nxs_log("BASE ufw=%p span=%llx", (void *)g_ufbase, UFSPAN);
     void *dom = f_domain_get();
-    if (!dom) { nxs_log("res dom null"); return; }
+    if (!dom) { nxs_log("res dom null"); ui_status("dom null"); return; }
     size_t n = 0;
     void **asms = f_domain_get_assemblies(dom, &n);
     nxs_log("res inicio asm=%zu", n);
+    ui_status("asm=%zu", n);
     for (size_t i = 0; i < n; i++) {
         void *img = f_assembly_get_image(asms[i]);
         if (!img) continue;
@@ -254,6 +264,7 @@ static void do_scan(void) {
     g_best = best;
     nxs_log("BEST off=%d total=%d", best, g_total);
     nxs_log("KEY hs=%p find=%p neck=%p nohs=%p", g_mi_hs, g_mi_find, g_mi_neck, g_mi_nohs);
+    ui_status("fim %d best %d", g_total, best);
 }
 
 static int patch_bytes(void *a, const uint32_t *ins, int n) {
@@ -269,21 +280,35 @@ static int patch_bytes(void *a, const uint32_t *ins, int n) {
 }
 
 static void do_patch(void) {
-    if (g_best < 0) { nxs_log("patch sem offset"); return; }
+    if (g_best < 0) { nxs_log("patch sem offset"); ui_status("sem offset"); return; }
     nxs_log("patch off=%d", g_best);
     uint32_t ins[2] = {0x52800020u, 0xD65F03C0u}; // mov w0,#1 ; ret
     void *t[4]; int n = 0;
     if (g_mi_hs)   t[n++] = g_mi_hs;
     if (g_mi_nohs) t[n++] = g_mi_nohs;
-    if (!n) { nxs_log("patch sem alvo"); return; }
+    if (!n) { nxs_log("patch sem alvo"); ui_status("sem alvo"); return; }
     for (int i = 0; i < n; i++) {
         void *a = (void *)(((uintptr_t *)t[i])[g_best]);
         nxs_log("tgt %d addr=%p", i, a);
         if (a) nxs_log("res %d", patch_bytes(a, ins, 2));
     }
+    ui_status("patch off %d", g_best);
 }
 
 // ---------------- UI ----------------
+
+@interface NXSPass : UIView
+@end
+
+@implementation NXSPass
+- (BOOL)pointInside:(CGPoint)p withEvent:(UIEvent *)e {
+    if (g_panel && !g_panel.hidden) {
+        CGPoint q = [g_panel convertPoint:p fromView:self];
+        if (CGRectContainsPoint(g_panel.bounds, q)) return YES;
+    }
+    return NO;
+}
+@end
 
 @interface NXS : NSObject
 + (instancetype)shared;
@@ -296,7 +321,6 @@ static void do_patch(void) {
 @end
 
 static UIWindow *g_win;
-static UIView *g_panel;
 static UIButton *g_btnOn;
 
 @implementation NXS
@@ -311,34 +335,45 @@ static UIButton *g_btnOn;
     for (UIScene *s in UIApplication.sharedApplication.connectedScenes)
         if ([s isKindOfClass:UIWindowScene.class]) { sc = (UIWindowScene *)s; break; }
     if (!sc) { nxs_log("ui sem scene"); return; }
+
     g_win = [[UIWindow alloc] initWithWindowScene:sc];
     g_win.windowLevel = UIWindowLevelAlert + 10;
     g_win.backgroundColor = UIColor.clearColor;
     UIViewController *vc = [UIViewController new];
+    vc.view = [NXSPass new];
     vc.view.backgroundColor = UIColor.clearColor;
     g_win.rootViewController = vc;
-    [g_win makeKeyAndVisible];
+    g_win.hidden = NO;
 
     UITapGestureRecognizer *g = [[UITapGestureRecognizer alloc]
         initWithTarget:self action:@selector(threeFinger:)];
     g.numberOfTouchesRequired = 3;
     g.cancelsTouchesInView = NO;
-    [g_win addGestureRecognizer:g];
+    UIWindow *host = nil;
+    for (UIWindow *w in sc.windows) if (w != g_win) { host = w; break; }
+    [host addGestureRecognizer:g];
 
-    g_panel = [[UIView alloc] initWithFrame:CGRectMake(14, 70, 208, 246)];
+    g_panel = [[UIView alloc] initWithFrame:CGRectMake(10, 58, 176, 214)];
     g_panel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.82];
-    g_panel.layer.cornerRadius = 12;
+    g_panel.layer.cornerRadius = 10;
     g_panel.hidden = YES;
 
-    UILabel *t = [[UILabel alloc] initWithFrame:CGRectMake(10, 6, 188, 20)];
+    UILabel *t = [[UILabel alloc] initWithFrame:CGRectMake(8, 4, 160, 16)];
     t.text = @"NEXUS v" NXS_VER;
     t.textColor = UIColor.greenColor;
-    t.font = [UIFont boldSystemFontOfSize:13];
+    t.font = [UIFont boldSystemFontOfSize:12];
     [g_panel addSubview:t];
 
+    g_stat = [[UILabel alloc] initWithFrame:CGRectMake(8, 20, 160, 14)];
+    g_stat.text = @"pronto";
+    g_stat.textColor = UIColor.yellowColor;
+    g_stat.font = [UIFont systemFontOfSize:9];
+    [g_panel addSubview:g_stat];
+
     g_btnOn = [UIButton buttonWithType:UIButtonTypeSystem];
-    g_btnOn.frame = CGRectMake(10, 32, 188, 38);
+    g_btnOn.frame = CGRectMake(8, 38, 160, 32);
     [g_btnOn setTitle:@"BYPASS: ON" forState:UIControlStateNormal];
+    g_btnOn.titleLabel.font = [UIFont systemFontOfSize:13];
     [g_btnOn addTarget:self action:@selector(toggle:) forControlEvents:UIControlEventTouchUpInside];
     [g_panel addSubview:g_btnOn];
 
@@ -346,32 +381,34 @@ static UIButton *g_btnOn;
     SEL sels[3] = {@selector(scanTap:), @selector(patchTap:), @selector(hideTap:)};
     for (int i = 0; i < 3; i++) {
         UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
-        b.frame = CGRectMake(10, 78 + i * 44, 188, 38);
+        b.frame = CGRectMake(8, 74 + i * 36, 160, 32);
         [b setTitle:names[i] forState:UIControlStateNormal];
+        b.titleLabel.font = [UIFont systemFontOfSize:13];
         [b addTarget:self action:sels[i] forControlEvents:UIControlEventTouchUpInside];
         [g_panel addSubview:b];
     }
 
-    UILabel *k = [[UILabel alloc] initWithFrame:CGRectMake(10, 212, 188, 26)];
+    UILabel *k = [[UILabel alloc] initWithFrame:CGRectMake(8, 184, 160, 24)];
     k.text = @"3 dedos = menu";
     k.textColor = UIColor.lightGrayColor;
-    k.font = [UIFont systemFontOfSize:10];
+    k.font = [UIFont systemFontOfSize:9];
     [g_panel addSubview:k];
 
     [vc.view addSubview:g_panel];
-    nxs_log("ui ok");
+    nxs_log("ui ok host=%p", host);
 }
 
 - (void)threeFinger:(UITapGestureRecognizer *)g {
     g_panel.hidden = !g_panel.hidden;
+    nxs_log("menu=%d", !g_panel.hidden);
 }
 - (void)toggle:(id)s {
     g_on = !g_on;
     [g_btnOn setTitle:(g_on ? @"BYPASS: ON" : @"BYPASS: OFF") forState:UIControlStateNormal];
     nxs_log("bypass=%d", g_on);
 }
-- (void)scanTap:(id)s { do_scan(); }
-- (void)patchTap:(id)s { do_patch(); }
+- (void)scanTap:(id)s { nxs_log("tap res"); do_scan(); }
+- (void)patchTap:(id)s { nxs_log("tap patch"); do_patch(); }
 - (void)hideTap:(id)s { g_panel.hidden = YES; }
 @end
 
