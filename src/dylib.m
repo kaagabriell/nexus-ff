@@ -7,7 +7,7 @@
 #import <stdarg.h>
 #import <string.h>
 
-#define NXS_VER "2.0"
+#define NXS_VER "2.1"
 
 typedef struct Il2CppDomain Il2CppDomain;
 typedef struct { void *rep; void *orig; } nxs_ipo;
@@ -17,6 +17,7 @@ extern CFStringRef SecTaskCopySigningIdentifier(void *task, CFErrorRef **err);
 extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 
 static NSString *gLogPath = nil;
+static NSString *gDummyDir = nil;
 static int gFd = -1;
 static __thread int gIn = 0;
 static UIView *gHost = nil;
@@ -68,20 +69,59 @@ static void rawlog(const char *fmt, ...) {
     gIn = 0;
 }
 
-static void say(NSString *s) {
-    rawlog("%s\n", s.UTF8String);
-}
+static void say(NSString *s) { rawlog("%s\n", s.UTF8String); }
 
 static int interesting(const char *p) {
     if (!p) return 0;
     if (strstr(p, "FreeFire.app")) return 1;
-    if (strstr(p, "SC_Info")) return 1;
-    if (strstr(p, "mobileprovision")) return 1;
-    if (strstr(p, "_CodeSignature")) return 1;
-    if (strstr(p, "CodeResources")) return 1;
-    if (strstr(p, "sinf")) return 1;
     if (strstr(p, "nexus.log")) return 1;
     return 0;
+}
+
+static int nxsMissing(const char *p) {
+    if (!p) return 0;
+    if (strstr(p, "/SC_Info/")) return 1;
+    if (strstr(p, "/freefireth")) return 1;
+    if (strstr(p, "CrackerXI")) return 1;
+    if (strstr(p, "MDConfig.plist")) return 1;
+    if (strstr(p, "SignedByEsign")) return 1;
+    if (strstr(p, "SignByEsign")) return 1;
+    if (strstr(p, "BroAreYouRetarded")) return 1;
+    return 0;
+}
+
+static NSString *dummyFor(const char *p) {
+    if (!gDummyDir || !p) return nil;
+    const char *b = strrchr(p, '/');
+    if (!b) return nil;
+    return [gDummyDir stringByAppendingPathComponent:[NSString stringWithUTF8String:b + 1]];
+}
+
+static void nxsPrep(void) {
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    gDummyDir = [docs stringByAppendingPathComponent:@"scd"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtPath:gDummyDir withIntermediateDirectories:YES attributes:nil error:NULL];
+    NSArray *names = @[ @"FreeFire.sinf", @"FreeFire.supf", @"FreeFire.supp", @"Manifest.plist",
+                        @"FreeFireMAX.sinf", @"FreeFireMAX.supf", @"freefireth.supp", @"freefiremax.supp",
+                        @"freefireth", @"CrackerXI", @"MDConfig.plist", @"SignedByEsign",
+                        @"SignByEsign", @"BroAreYouRetarded.dylib" ];
+    for (NSString *n in names) {
+        NSString *fp = [gDummyDir stringByAppendingPathComponent:n];
+        if ([fm fileExistsAtPath:fp]) continue;
+        NSMutableData *d = [NSMutableData dataWithLength:256];
+        if ([n hasSuffix:@".sinf"]) {
+            d = [NSMutableData dataWithLength:768];
+            uint8_t *b = d.mutableBytes;
+            b[2] = 3;
+            memcpy(b + 4, "sinf", 4);
+        } else if ([n hasSuffix:@".plist"]) {
+            NSString *x = @"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict/></plist>\n";
+            d = [[x dataUsingEncoding:NSUTF8StringEncoding] mutableCopy];
+        }
+        [d writeToFile:fp atomically:NO];
+    }
+    say(@"scd pronto");
 }
 
 static CFTypeRef repl_STCVFE(void *task, CFStringRef key, CFErrorRef **err) {
@@ -126,6 +166,14 @@ static int repl_open(const char *p, int f, ...) {
     int (*fn)(const char *, int, ...) = (int (*)(const char *, int, ...))g_ipo[2].orig;
     if (!fn) return -1;
     int r = fn(p, f, m);
+    if (r < 0 && nxsMissing(p)) {
+        NSString *d = dummyFor(p);
+        if (d) {
+            int r2 = fn(d.UTF8String, f, m);
+            rawlog("SPOOF open %d %s\n", r2, p);
+            if (r2 >= 0) return r2;
+        }
+    }
     if (interesting(p)) rawlog("open %d %s\n", r, p);
     return r;
 }
@@ -141,6 +189,14 @@ static int repl_openat(int d, const char *p, int f, ...) {
     int (*fn)(int, const char *, int, ...) = (int (*)(int, const char *, int, ...))g_ipo[3].orig;
     if (!fn) return -1;
     int r = fn(d, p, f, m);
+    if (r < 0 && nxsMissing(p)) {
+        NSString *dd = dummyFor(p);
+        if (dd) {
+            int r2 = fn(AT_FDCWD, dd.UTF8String, f, m);
+            rawlog("SPOOF openat %d %s\n", r2, p);
+            if (r2 >= 0) return r2;
+        }
+    }
     if (interesting(p)) rawlog("openat %d %s\n", r, p);
     return r;
 }
@@ -149,6 +205,10 @@ static int repl_access(const char *p, int m) {
     int (*fn)(const char *, int) = (int (*)(const char *, int))g_ipo[4].orig;
     if (!fn) return -1;
     int r = fn(p, m);
+    if (r < 0 && nxsMissing(p)) {
+        rawlog("SPOOF access %s\n", p);
+        return 0;
+    }
     if (interesting(p)) rawlog("access %d %s\n", r, p);
     return r;
 }
@@ -157,25 +217,32 @@ static int repl_faccessat(int d, const char *p, int m, int fl) {
     int (*fn)(int, const char *, int, int) = (int (*)(int, const char *, int, int))g_ipo[5].orig;
     if (!fn) return -1;
     int r = fn(d, p, m, fl);
+    if (r < 0 && nxsMissing(p)) {
+        rawlog("SPOOF faccessat %s\n", p);
+        return 0;
+    }
     if (interesting(p)) rawlog("faccessat %d %s\n", r, p);
     return r;
 }
 
-static int repl_stat(const char *p, struct stat *st) {
-    int (*fn)(const char *, struct stat *) = (int (*)(const char *, struct stat *))g_ipo[6].orig;
+static int spoofStat(const char *p, struct stat *st, int idx) {
+    int (*fn)(const char *, struct stat *) = (int (*)(const char *, struct stat *))g_ipo[idx].orig;
     if (!fn) return -1;
     int r = fn(p, st);
+    if (r < 0 && nxsMissing(p) && st) {
+        memset(st, 0, sizeof(*st));
+        st->st_mode = S_IFREG | 0444;
+        st->st_size = 768;
+        st->st_nlink = 1;
+        rawlog("SPOOF stat %s\n", p);
+        return 0;
+    }
     if (interesting(p)) rawlog("stat %d %s\n", r, p);
     return r;
 }
 
-static int repl_lstat(const char *p, struct stat *st) {
-    int (*fn)(const char *, struct stat *) = (int (*)(const char *, struct stat *))g_ipo[7].orig;
-    if (!fn) return -1;
-    int r = fn(p, st);
-    if (interesting(p)) rawlog("lstat %d %s\n", r, p);
-    return r;
-}
+static int repl_stat(const char *p, struct stat *st) { return spoofStat(p, st, 6); }
+static int repl_lstat(const char *p, struct stat *st) { return spoofStat(p, st, 7); }
 
 static int repl_csops(pid_t pid, unsigned int op, void *buf, size_t len) {
     int (*fn)(pid_t, unsigned int, void *, size_t) =
@@ -222,8 +289,7 @@ static void buildPanel(void) {
     gStatus = [[UILabel alloc] initWithFrame:CGRectMake(16, 40, w - 32, 20)];
     gStatus.textColor = [UIColor colorWithWhite:0.7 alpha:1];
     gStatus.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
-    gStatus.text = [NSString stringWithFormat:@"il2cpp: %@  instr: on  asm: %d",
-                    (gAssemblies >= 0 ? @"ok" : @"-"), gAssemblies];
+    gStatus.text = [NSString stringWithFormat:@"asm: %d  scd: on  ent: on", gAssemblies];
     [gPanel addSubview:gStatus];
 
     UIView *line = [[UIView alloc] initWithFrame:CGRectMake(16, 66, w - 32, 1)];
@@ -231,7 +297,7 @@ static void buildPanel(void) {
     [gPanel addSubview:line];
 
     UILabel *ph = [[UILabel alloc] initWithFrame:CGRectMake(16, 80, w - 32, 40)];
-    ph.text = @"v2.0: instrumentacao de integridade";
+    ph.text = @"v2.1: fingerprint SC_Info spoofado";
     ph.textColor = [UIColor colorWithWhite:0.55 alpha:1];
     ph.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular];
     [gPanel addSubview:ph];
@@ -298,8 +364,6 @@ static void probeIl2cpp(void) {
         ((FnAsm)sym2)(dom, &n);
         gAssemblies = (int)n;
         say([NSString stringWithFormat:@"assemblies=%zu", n]);
-    } else {
-        say(@"sem il2cpp_domain_get_assemblies");
     }
 }
 
@@ -317,8 +381,8 @@ __attribute__((constructor)) static void entry(void) {
         NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
         gLogPath = [docs stringByAppendingPathComponent:@"nexus.log"];
         gFd = open(gLogPath.UTF8String, O_WRONLY | O_CREAT | O_APPEND, 0644);
-        say([NSString stringWithFormat:@"NEXUS v%s instrumentado", NXS_VER]);
-        say(@"interpose: entitlements + arquivos + csops");
+        say([NSString stringWithFormat:@"NEXUS v%s spoof SC_Info", NXS_VER]);
+        nxsPrep();
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             attachToGame();
