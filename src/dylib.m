@@ -1,4 +1,4 @@
-// NEXUS v3.6
+// NEXUS v3.7
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -14,7 +14,7 @@
 #import <string.h>
 #import <stdlib.h>
 
-#define NXS_VER "3.6"
+#define NXS_VER "3.7"
 #define UFSPAN  0x80000000ULL
 #define TAB_W   54
 #define TAB_H   26
@@ -194,7 +194,7 @@ static const char *mi_name(void *m) {
 }
 
 static void *g_mi_hs, *g_mi_find, *g_mi_neck, *g_mi_nohs;
-static uintptr_t g_off[8][64];
+static uintptr_t g_off[8][128];
 static int g_nd[8], g_inr[8], g_total;
 static uintptr_t g_ufbase;
 static int g_best = -1;
@@ -210,6 +210,7 @@ static void do_scan(void) {
     memset(g_nd, 0, sizeof g_nd);
     memset(g_inr, 0, sizeof g_inr);
     g_total = 0;
+    g_best = -1;
     ui_status("syms...");
     if (syms() > 0) { nxs_log("syms insuf"); ui_status("syms insuf"); return; }
     Dl_info di;
@@ -245,7 +246,7 @@ static void do_scan(void) {
                     int found = 0;
                     for (int j = 0; j < g_nd[o]; j++)
                         if (g_off[o][j] == v) { found = 1; break; }
-                    if (!found && g_nd[o] < 64) g_off[o][g_nd[o]++] = v;
+                    if (!found && g_nd[o] < 128) g_off[o][g_nd[o]++] = v;
                 }
                 if (!strcmp(kn, "UIHudNameEnemyController") && !strcmp(mn, "IsHeadShotCollider")) g_mi_hs = m;
                 if (!strcmp(kn, "UGCAnimationControllerComplex") && !strcmp(mn, "findBodyPartIndexExact")) g_mi_find = m;
@@ -259,16 +260,21 @@ static void do_scan(void) {
         nxs_log("OFF %d nd=%d inr=%d w0=%p w1=%p w2=%p", o, g_nd[o], g_inr[o],
                 (void *)g_off[o][0], (void *)g_off[o][1], (void *)g_off[o][2]);
     }
-    int best = -1;
-    for (int o = 0; o < 8; o++)
-        if (g_total > 0 && g_inr[o] == g_total && g_nd[o] == g_total) { best = o; break; }
-    if (best < 0)
+    if (g_total > 0 && g_inr[0] >= (g_total * 9) / 10) {
+        g_best = 0;
+    } else {
+        int best = -1;
         for (int o = 0; o < 8; o++)
-            if (g_inr[o] > 0 && (best < 0 || g_inr[o] > g_inr[best])) best = o;
-    g_best = best;
-    nxs_log("BEST off=%d total=%d", best, g_total);
+            if (g_total > 0 && g_inr[o] == g_total && g_nd[o] == g_total) { best = o; break; }
+        if (best < 0)
+            for (int o = 0; o < 8; o++)
+                if (g_inr[o] > 0 && (best < 0 || g_inr[o] > g_inr[best])) best = o;
+        g_best = best;
+    }
+    nxs_log("BEST off=%d total=%d", g_best, g_total);
     nxs_log("KEY hs=%p find=%p neck=%p nohs=%p", g_mi_hs, g_mi_find, g_mi_neck, g_mi_nohs);
-    ui_status("fim %d best %d", g_total, best);
+    if (g_mi_hs) nxs_log("KEYADDR hs=%p", (void *)((uintptr_t *)g_mi_hs)[0]);
+    ui_status("fim %d off %d", g_total, g_best);
 }
 
 static int patch_bytes(void *a, const uint32_t *ins, int n) {
@@ -285,18 +291,20 @@ static int patch_bytes(void *a, const uint32_t *ins, int n) {
 
 static void do_patch(void) {
     if (g_best < 0) { nxs_log("patch sem offset"); ui_status("sem offset"); return; }
-    nxs_log("patch off=%d", g_best);
-    uint32_t ins[2] = {0x52800020u, 0xD65F03C0u}; // mov w0,#1 ; ret
-    void *t[4]; int n = 0;
-    if (g_mi_hs)   t[n++] = g_mi_hs;
-    if (g_mi_nohs) t[n++] = g_mi_nohs;
-    if (!n) { nxs_log("patch sem alvo"); ui_status("sem alvo"); return; }
-    for (int i = 0; i < n; i++) {
-        void *a = (void *)(((uintptr_t *)t[i])[g_best]);
-        nxs_log("tgt %d addr=%p", i, a);
-        if (a) nxs_log("res %d", patch_bytes(a, ins, 2));
+    if (!g_mi_hs) { nxs_log("patch sem alvo"); ui_status("sem alvo"); return; }
+    void *a = (void *)(((uintptr_t *)g_mi_hs)[g_best]);
+    nxs_log("patch off=%d addr=%p", g_best, a);
+    if (!a || (uintptr_t)a < g_ufbase || (uintptr_t)a >= g_ufbase + UFSPAN) {
+        nxs_log("addr fora de faixa");
+        ui_status("addr fora");
+        return;
     }
-    ui_status("patch off %d", g_best);
+    uint32_t *q = (uint32_t *)a;
+    nxs_log("antes %08x %08x", q[0], q[1]);
+    uint32_t ins[2] = {0x52800020u, 0xD65F03C0u}; // mov w0,#1 ; ret
+    int r = patch_bytes(a, ins, 2);
+    nxs_log("res %d depois %08x %08x", r, q[0], q[1]);
+    ui_status("patch %s", r ? "ok" : "falhou");
 }
 
 // ---------------- UI ----------------
