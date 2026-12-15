@@ -1,17 +1,24 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
+#import <sys/stat.h>
+#import <fcntl.h>
+#import <unistd.h>
+#import <stdarg.h>
+#import <string.h>
 
-#define NXS_VER "1.9"
+#define NXS_VER "2.0"
 
 typedef struct Il2CppDomain Il2CppDomain;
-
-typedef struct { const void *rep; const void *orig; } nxs_ipo;
+typedef struct { void *rep; void *orig; } nxs_ipo;
 
 extern CFTypeRef SecTaskCopyValueForEntitlement(void *task, CFStringRef key, CFErrorRef **err);
 extern CFStringRef SecTaskCopySigningIdentifier(void *task, CFErrorRef **err);
+extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 
 static NSString *gLogPath = nil;
+static int gFd = -1;
+static __thread int gIn = 0;
 static UIView *gHost = nil;
 static UIView *gPanel = nil;
 static UILabel *gStatus = nil;
@@ -19,20 +26,165 @@ static int gTries = 0;
 static int gAssemblies = -1;
 static BOOL gAttached = NO;
 
-static void *(*o_STCVFE)(void *, CFStringRef, CFErrorRef **);
-static CFStringRef (*o_STCSI)(void *, CFErrorRef **);
+static void say(NSString *s);
+static void rawlog(const char *fmt, ...);
+static void toggleMenu(void);
 
-static void say(NSString *s) {
-    NSDateFormatter *f = [NSDateFormatter new];
-    f.dateFormat = @"HH:mm:ss";
-    NSString *line = [NSString stringWithFormat:@"%@ %@\n", [f stringFromDate:NSDate.date], s];
-    if (gLogPath) {
-        FILE *fp = fopen(gLogPath.UTF8String, "a");
-        if (fp) { fputs(line.UTF8String, fp); fclose(fp); }
+static CFTypeRef repl_STCVFE(void *task, CFStringRef key, CFErrorRef **err);
+static CFStringRef repl_STCSI(void *task, CFErrorRef **err);
+static int repl_open(const char *p, int f, ...);
+static int repl_openat(int d, const char *p, int f, ...);
+static int repl_access(const char *p, int m);
+static int repl_faccessat(int d, const char *p, int m, int fl);
+static int repl_stat(const char *p, struct stat *st);
+static int repl_lstat(const char *p, struct stat *st);
+static int repl_csops(pid_t pid, unsigned int op, void *buf, size_t len);
+
+__attribute__((used, section("__DATA,__interpose")))
+static nxs_ipo g_ipo[] = {
+    { (void *)repl_STCVFE, (void *)SecTaskCopyValueForEntitlement },
+    { (void *)repl_STCSI, (void *)SecTaskCopySigningIdentifier },
+    { (void *)repl_open, (void *)open },
+    { (void *)repl_openat, (void *)openat },
+    { (void *)repl_access, (void *)access },
+    { (void *)repl_faccessat, (void *)faccessat },
+    { (void *)repl_stat, (void *)stat },
+    { (void *)repl_lstat, (void *)lstat },
+    { (void *)repl_csops, (void *)csops },
+};
+
+static void rawlog(const char *fmt, ...) {
+    if (gFd < 0 || gIn) return;
+    gIn = 1;
+    char b[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(b, sizeof(b), fmt, ap);
+    va_end(ap);
+    if (n > 0) {
+        if (n > (int)sizeof(b)) n = (int)sizeof(b);
+        write(gFd, b, n);
     }
+    gIn = 0;
 }
 
-static void toggleMenu(void);
+static void say(NSString *s) {
+    rawlog("%s\n", s.UTF8String);
+}
+
+static int interesting(const char *p) {
+    if (!p) return 0;
+    if (strstr(p, "FreeFire.app")) return 1;
+    if (strstr(p, "SC_Info")) return 1;
+    if (strstr(p, "mobileprovision")) return 1;
+    if (strstr(p, "_CodeSignature")) return 1;
+    if (strstr(p, "CodeResources")) return 1;
+    if (strstr(p, "sinf")) return 1;
+    if (strstr(p, "nexus.log")) return 1;
+    return 0;
+}
+
+static CFTypeRef repl_STCVFE(void *task, CFStringRef key, CFErrorRef **err) {
+    NSString *k = key ? (__bridge NSString *)key : @"(nil)";
+    CFTypeRef r = NULL;
+    if (key) {
+        if ([k isEqualToString:@"application-identifier"])
+            r = CFBridgingRetain(@"98573T3W6L.com.dts.freefireth");
+        else if ([k isEqualToString:@"com.apple.developer.team-identifier"])
+            r = CFBridgingRetain(@"98573T3W6L");
+        else if ([k isEqualToString:@"get-task-allow"])
+            r = CFBridgingRetain(@NO);
+        else if ([k isEqualToString:@"com.apple.security.application-groups"])
+            r = CFBridgingRetain(@[@"group.freefire"]);
+        else if ([k isEqualToString:@"aps-environment"])
+            r = CFBridgingRetain(@"production");
+        else if ([k isEqualToString:@"com.apple.developer.associated-domains"])
+            r = CFBridgingRetain(@[@"applinks:game.ff.garena.com"]);
+    }
+    if (!r) {
+        CFTypeRef (*fn)(void *, CFStringRef, CFErrorRef **) =
+            (CFTypeRef (*)(void *, CFStringRef, CFErrorRef **))g_ipo[0].orig;
+        if (fn) r = fn(task, key, err);
+    }
+    rawlog("STCVFE %s -> %s\n", k.UTF8String, r ? "valor" : "nil");
+    return r;
+}
+
+static CFStringRef repl_STCSI(void *task, CFErrorRef **err) {
+    rawlog("STCSI -> com.dts.freefireth\n");
+    return (CFStringRef)CFBridgingRetain(@"com.dts.freefireth");
+}
+
+static int repl_open(const char *p, int f, ...) {
+    mode_t m = 0;
+    if (f & O_CREAT) {
+        va_list ap;
+        va_start(ap, f);
+        m = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    int (*fn)(const char *, int, ...) = (int (*)(const char *, int, ...))g_ipo[2].orig;
+    if (!fn) return -1;
+    int r = fn(p, f, m);
+    if (interesting(p)) rawlog("open %d %s\n", r, p);
+    return r;
+}
+
+static int repl_openat(int d, const char *p, int f, ...) {
+    mode_t m = 0;
+    if (f & O_CREAT) {
+        va_list ap;
+        va_start(ap, f);
+        m = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    int (*fn)(int, const char *, int, ...) = (int (*)(int, const char *, int, ...))g_ipo[3].orig;
+    if (!fn) return -1;
+    int r = fn(d, p, f, m);
+    if (interesting(p)) rawlog("openat %d %s\n", r, p);
+    return r;
+}
+
+static int repl_access(const char *p, int m) {
+    int (*fn)(const char *, int) = (int (*)(const char *, int))g_ipo[4].orig;
+    if (!fn) return -1;
+    int r = fn(p, m);
+    if (interesting(p)) rawlog("access %d %s\n", r, p);
+    return r;
+}
+
+static int repl_faccessat(int d, const char *p, int m, int fl) {
+    int (*fn)(int, const char *, int, int) = (int (*)(int, const char *, int, int))g_ipo[5].orig;
+    if (!fn) return -1;
+    int r = fn(d, p, m, fl);
+    if (interesting(p)) rawlog("faccessat %d %s\n", r, p);
+    return r;
+}
+
+static int repl_stat(const char *p, struct stat *st) {
+    int (*fn)(const char *, struct stat *) = (int (*)(const char *, struct stat *))g_ipo[6].orig;
+    if (!fn) return -1;
+    int r = fn(p, st);
+    if (interesting(p)) rawlog("stat %d %s\n", r, p);
+    return r;
+}
+
+static int repl_lstat(const char *p, struct stat *st) {
+    int (*fn)(const char *, struct stat *) = (int (*)(const char *, struct stat *))g_ipo[7].orig;
+    if (!fn) return -1;
+    int r = fn(p, st);
+    if (interesting(p)) rawlog("lstat %d %s\n", r, p);
+    return r;
+}
+
+static int repl_csops(pid_t pid, unsigned int op, void *buf, size_t len) {
+    int (*fn)(pid_t, unsigned int, void *, size_t) =
+        (int (*)(pid_t, unsigned int, void *, size_t))g_ipo[8].orig;
+    if (!fn) return -1;
+    int r = fn(pid, op, buf, len);
+    rawlog("csops 0x%x -> %d\n", op, r);
+    return r;
+}
 
 @interface Nxs : NSObject
 @end
@@ -42,37 +194,6 @@ static void toggleMenu(void);
 - (void)onTap:(UITapGestureRecognizer *)g { toggleMenu(); }
 - (void)onClose:(id)s { toggleMenu(); }
 @end
-
-static CFTypeRef repl_STCVFE(void *task, CFStringRef key, CFErrorRef **err) {
-    if (key) {
-        NSString *k = (__bridge NSString *)key;
-        if ([k isEqualToString:@"application-identifier"])
-            return CFBridgingRetain(@"98573T3W6L.com.dts.freefireth");
-        if ([k isEqualToString:@"com.apple.developer.team-identifier"])
-            return CFBridgingRetain(@"98573T3W6L");
-        if ([k isEqualToString:@"get-task-allow"])
-            return CFBridgingRetain(@NO);
-        if ([k isEqualToString:@"com.apple.security.application-groups"])
-            return CFBridgingRetain(@[@"group.freefire"]);
-        if ([k isEqualToString:@"aps-environment"])
-            return CFBridgingRetain(@"production");
-        if ([k isEqualToString:@"com.apple.developer.associated-domains"])
-            return CFBridgingRetain(@[@"applinks:game.ff.garena.com"]);
-    }
-    if (!o_STCVFE) o_STCVFE = dlsym(RTLD_NEXT, "SecTaskCopyValueForEntitlement");
-    if (o_STCVFE) return o_STCVFE(task, key, err);
-    return NULL;
-}
-
-static CFStringRef repl_STCSI(void *task, CFErrorRef **err) {
-    return (CFStringRef)CFBridgingRetain(@"com.dts.freefireth");
-}
-
-__attribute__((used, section("__DATA,__interpose")))
-static const nxs_ipo g_ipo[] = {
-    { (const void *)repl_STCVFE, (const void *)SecTaskCopyValueForEntitlement },
-    { (const void *)repl_STCSI, (const void *)SecTaskCopySigningIdentifier },
-};
 
 static void buildPanel(void) {
     if (gPanel || !gHost) return;
@@ -101,8 +222,8 @@ static void buildPanel(void) {
     gStatus = [[UILabel alloc] initWithFrame:CGRectMake(16, 40, w - 32, 20)];
     gStatus.textColor = [UIColor colorWithWhite:0.7 alpha:1];
     gStatus.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
-    gStatus.text = [NSString stringWithFormat:@"il2cpp: %@  bypass: on",
-                    (gAssemblies >= 0 ? @"ok" : @"-")];
+    gStatus.text = [NSString stringWithFormat:@"il2cpp: %@  instr: on  asm: %d",
+                    (gAssemblies >= 0 ? @"ok" : @"-"), gAssemblies];
     [gPanel addSubview:gStatus];
 
     UIView *line = [[UIView alloc] initWithFrame:CGRectMake(16, 66, w - 32, 1)];
@@ -110,7 +231,7 @@ static void buildPanel(void) {
     [gPanel addSubview:line];
 
     UILabel *ph = [[UILabel alloc] initWithFrame:CGRectMake(16, 80, w - 32, 40)];
-    ph.text = @"Aba de funcoes: proxima etapa";
+    ph.text = @"v2.0: instrumentacao de integridade";
     ph.textColor = [UIColor colorWithWhite:0.55 alpha:1];
     ph.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular];
     [gPanel addSubview:ph];
@@ -195,8 +316,9 @@ __attribute__((constructor)) static void entry(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
         gLogPath = [docs stringByAppendingPathComponent:@"nexus.log"];
-        say([NSString stringWithFormat:@"NEXUS v%s carregando", NXS_VER]);
-        say(@"interpose: entitlements");
+        gFd = open(gLogPath.UTF8String, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        say([NSString stringWithFormat:@"NEXUS v%s instrumentado", NXS_VER]);
+        say(@"interpose: entitlements + arquivos + csops");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             attachToGame();
