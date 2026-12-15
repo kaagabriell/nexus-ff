@@ -7,7 +7,7 @@
 #import <stdarg.h>
 #import <string.h>
 
-#define NXS_VER "2.1"
+#define NXS_VER "2.2"
 
 typedef struct Il2CppDomain Il2CppDomain;
 typedef struct { void *rep; void *orig; } nxs_ipo;
@@ -94,7 +94,9 @@ static NSString *dummyFor(const char *p) {
     if (!gDummyDir || !p) return nil;
     const char *b = strrchr(p, '/');
     if (!b) return nil;
-    return [gDummyDir stringByAppendingPathComponent:[NSString stringWithUTF8String:b + 1]];
+    NSString *f = [gDummyDir stringByAppendingPathComponent:[NSString stringWithUTF8String:b + 1]];
+    if ([[NSFileManager defaultManager] fileExistsAtPath:f]) return f;
+    return nil;
 }
 
 static void nxsPrep(void) {
@@ -106,6 +108,7 @@ static void nxsPrep(void) {
                         @"FreeFireMAX.sinf", @"FreeFireMAX.supf", @"freefireth.supp", @"freefiremax.supp",
                         @"freefireth", @"CrackerXI", @"MDConfig.plist", @"SignedByEsign",
                         @"SignByEsign", @"BroAreYouRetarded.dylib" ];
+    int made = 0;
     for (NSString *n in names) {
         NSString *fp = [gDummyDir stringByAppendingPathComponent:n];
         if ([fm fileExistsAtPath:fp]) continue;
@@ -119,9 +122,14 @@ static void nxsPrep(void) {
             NSString *x = @"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict/></plist>\n";
             d = [[x dataUsingEncoding:NSUTF8StringEncoding] mutableCopy];
         }
-        [d writeToFile:fp atomically:NO];
+        if ([d writeToFile:fp atomically:NO]) made++;
     }
-    say(@"scd pronto");
+    say([NSString stringWithFormat:@"scd: %d novos", made]);
+    for (NSString *n in names) {
+        NSString *fp = [gDummyDir stringByAppendingPathComponent:n];
+        NSDictionary *a = [fm attributesOfItemAtPath:fp error:NULL];
+        say([NSString stringWithFormat:@"scd %@ %llu", n, a ? [a fileSize] : 0ULL]);
+    }
 }
 
 static CFTypeRef repl_STCVFE(void *task, CFStringRef key, CFErrorRef **err) {
@@ -172,6 +180,8 @@ static int repl_open(const char *p, int f, ...) {
             int r2 = fn(d.UTF8String, f, m);
             rawlog("SPOOF open %d %s\n", r2, p);
             if (r2 >= 0) return r2;
+        } else {
+            rawlog("SPOOF open sem dummy %s\n", p);
         }
     }
     if (interesting(p)) rawlog("open %d %s\n", r, p);
@@ -205,7 +215,7 @@ static int repl_access(const char *p, int m) {
     int (*fn)(const char *, int) = (int (*)(const char *, int))g_ipo[4].orig;
     if (!fn) return -1;
     int r = fn(p, m);
-    if (r < 0 && nxsMissing(p)) {
+    if (r < 0 && nxsMissing(p) && dummyFor(p)) {
         rawlog("SPOOF access %s\n", p);
         return 0;
     }
@@ -217,7 +227,7 @@ static int repl_faccessat(int d, const char *p, int m, int fl) {
     int (*fn)(int, const char *, int, int) = (int (*)(int, const char *, int, int))g_ipo[5].orig;
     if (!fn) return -1;
     int r = fn(d, p, m, fl);
-    if (r < 0 && nxsMissing(p)) {
+    if (r < 0 && nxsMissing(p) && dummyFor(p)) {
         rawlog("SPOOF faccessat %s\n", p);
         return 0;
     }
@@ -229,7 +239,7 @@ static int spoofStat(const char *p, struct stat *st, int idx) {
     int (*fn)(const char *, struct stat *) = (int (*)(const char *, struct stat *))g_ipo[idx].orig;
     if (!fn) return -1;
     int r = fn(p, st);
-    if (r < 0 && nxsMissing(p) && st) {
+    if (r < 0 && nxsMissing(p) && st && dummyFor(p)) {
         memset(st, 0, sizeof(*st));
         st->st_mode = S_IFREG | 0444;
         st->st_size = 768;
@@ -249,7 +259,14 @@ static int repl_csops(pid_t pid, unsigned int op, void *buf, size_t len) {
         (int (*)(pid_t, unsigned int, void *, size_t))g_ipo[8].orig;
     if (!fn) return -1;
     int r = fn(pid, op, buf, len);
-    rawlog("csops 0x%x -> %d\n", op, r);
+    if (r == 0 && op == 0 && buf && len >= 4) {
+        uint32_t f = *(uint32_t *)buf;
+        uint32_t n = f & ~0x4u & ~0x2u;
+        *(uint32_t *)buf = n;
+        rawlog("csops status 0x%x -> 0x%x\n", f, n);
+    } else {
+        rawlog("csops 0x%x -> %d\n", op, r);
+    }
     return r;
 }
 
@@ -289,7 +306,7 @@ static void buildPanel(void) {
     gStatus = [[UILabel alloc] initWithFrame:CGRectMake(16, 40, w - 32, 20)];
     gStatus.textColor = [UIColor colorWithWhite:0.7 alpha:1];
     gStatus.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
-    gStatus.text = [NSString stringWithFormat:@"asm: %d  scd: on  ent: on", gAssemblies];
+    gStatus.text = [NSString stringWithFormat:@"asm: %d  csflags: off  scd: real", gAssemblies];
     [gPanel addSubview:gStatus];
 
     UIView *line = [[UIView alloc] initWithFrame:CGRectMake(16, 66, w - 32, 1)];
@@ -297,7 +314,7 @@ static void buildPanel(void) {
     [gPanel addSubview:line];
 
     UILabel *ph = [[UILabel alloc] initWithFrame:CGRectMake(16, 80, w - 32, 40)];
-    ph.text = @"v2.1: fingerprint SC_Info spoofado";
+    ph.text = @"v2.2: csops mascarado + SC_Info real";
     ph.textColor = [UIColor colorWithWhite:0.55 alpha:1];
     ph.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular];
     [gPanel addSubview:ph];
@@ -381,7 +398,7 @@ __attribute__((constructor)) static void entry(void) {
         NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
         gLogPath = [docs stringByAppendingPathComponent:@"nexus.log"];
         gFd = open(gLogPath.UTF8String, O_WRONLY | O_CREAT | O_APPEND, 0644);
-        say([NSString stringWithFormat:@"NEXUS v%s spoof SC_Info", NXS_VER]);
+        say([NSString stringWithFormat:@"NEXUS v%s csops+scd", NXS_VER]);
         nxsPrep();
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
