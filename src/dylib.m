@@ -1,4 +1,4 @@
-// NEXUS v3.4
+// NEXUS v3.5
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -14,7 +14,7 @@
 #import <string.h>
 #import <stdlib.h>
 
-#define NXS_VER "3.4"
+#define NXS_VER "3.5"
 #define UFSPAN  0x80000000ULL
 
 static int g_on = 1;
@@ -301,12 +301,12 @@ static void do_patch(void) {
 @end
 
 @implementation NXSPass
-- (BOOL)pointInside:(CGPoint)p withEvent:(UIEvent *)e {
+- (UIView *)hitTest:(CGPoint)p withEvent:(UIEvent *)e {
     if (g_panel && !g_panel.hidden) {
         CGPoint q = [g_panel convertPoint:p fromView:self];
-        if (CGRectContainsPoint(g_panel.bounds, q)) return YES;
+        if (CGRectContainsPoint(g_panel.bounds, q)) return [super hitTest:p withEvent:e];
     }
-    return NO;
+    return nil;
 }
 @end
 
@@ -337,7 +337,7 @@ static UIButton *g_btnOn;
     if (!sc) { nxs_log("ui sem scene"); return; }
 
     g_win = [[UIWindow alloc] initWithWindowScene:sc];
-    g_win.windowLevel = UIWindowLevelAlert + 10;
+    g_win.windowLevel = UIWindowLevelNormal + 1;
     g_win.backgroundColor = UIColor.clearColor;
     UIViewController *vc = [UIViewController new];
     vc.view = [NXSPass new];
@@ -399,6 +399,12 @@ static UIButton *g_btnOn;
 }
 
 - (void)threeFinger:(UITapGestureRecognizer *)g {
+    if (g_win.hidden) {
+        g_win.hidden = NO;
+        g_panel.hidden = NO;
+        nxs_log("menu=show");
+        return;
+    }
     g_panel.hidden = !g_panel.hidden;
     nxs_log("menu=%d", !g_panel.hidden);
 }
@@ -409,7 +415,7 @@ static UIButton *g_btnOn;
 }
 - (void)scanTap:(id)s { nxs_log("tap res"); do_scan(); }
 - (void)patchTap:(id)s { nxs_log("tap patch"); do_patch(); }
-- (void)hideTap:(id)s { g_panel.hidden = YES; }
+- (void)hideTap:(id)s { g_win.hidden = YES; nxs_log("menu=hide"); }
 @end
 
 __attribute__((constructor))
