@@ -1,4 +1,4 @@
-// NEXUS v3.7
+// NEXUS v3.8
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -14,7 +14,7 @@
 #import <string.h>
 #import <stdlib.h>
 
-#define NXS_VER "3.7"
+#define NXS_VER "3.8"
 #define UFSPAN  0x80000000ULL
 #define TAB_W   54
 #define TAB_H   26
@@ -400,7 +400,15 @@ static CGFloat g_x = 10, g_y = 58;
     [g_panel addSubview:k];
 
     [vc.view addSubview:g_panel];
-    nxs_log("ui ok");
+
+    UIWindow *host = nil;
+    for (UIWindow *w in sc.windows) if (w != g_win) { host = w; break; }
+    if (host) {
+        [host makeKeyAndVisible];
+        nxs_log("ui ok host=%p key", host);
+    } else {
+        nxs_log("ui ok sem host");
+    }
 }
 
 - (void)expand {
