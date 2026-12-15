@@ -1,10 +1,11 @@
-// NEXUS v3.2
+// NEXUS v3.3
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
 #import <mach/mach.h>
+#import <libkern/OSCacheControl.h>
 #import <sys/mman.h>
 #import <sys/stat.h>
 #import <fcntl.h>
@@ -13,7 +14,7 @@
 #import <string.h>
 #import <stdlib.h>
 
-#define NXS_VER "3.2"
+#define NXS_VER "3.3"
 #define UFSPAN  0x80000000ULL
 
 static int g_on = 1;
@@ -263,7 +264,7 @@ static int patch_bytes(void *a, const uint32_t *ins, int n) {
                                   VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
     if (kr) { nxs_log("vmprot kr=%d", kr); return 0; }
     memcpy(a, ins, (size_t)n * 4);
-    __builtin___clear_cache((char *)a, (char *)a + n * 4);
+    sys_icache_invalidate(a, (size_t)n * 4);
     return 1;
 }
 
