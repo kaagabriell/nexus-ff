@@ -1,4 +1,4 @@
-// NEXUS v3.8
+// NEXUS v3.9
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -14,7 +14,7 @@
 #import <string.h>
 #import <stdlib.h>
 
-#define NXS_VER "3.8"
+#define NXS_VER "3.9"
 #define UFSPAN  0x80000000ULL
 #define TAB_W   54
 #define TAB_H   26
@@ -24,6 +24,7 @@
 static int g_on = 1;
 static UIView *g_panel;
 static UILabel *g_stat;
+static char g_scd[512];
 
 static void nxs_log(const char *fmt, ...) {
     va_list a; va_start(a, fmt);
@@ -74,10 +75,12 @@ static const char *dummyFor(const char *path) {
     if (!hit) return NULL;
     const char *b = strrchr(rel, '/');
     b = b ? b + 1 : rel;
+    snprintf(g_dum, sizeof g_dum, "%s/%s", g_scd, b);
+    if (o_access(g_dum, F_OK) == 0) return g_dum;
     snprintf(g_dum, sizeof g_dum, "%s/Documents/scd/%s",
              [NSHomeDirectory() UTF8String], b);
-    if (o_access(g_dum, F_OK) != 0) return NULL;
-    return g_dum;
+    if (o_access(g_dum, F_OK) == 0) return g_dum;
+    return NULL;
 }
 
 static int nxs_open(const char *p, int fl, ...) {
@@ -439,6 +442,9 @@ static CGFloat g_x = 10, g_y = 58;
 __attribute__((constructor))
 static void nxs_entry(void) {
     nxs_log("=== NEXUS v" NXS_VER " ===");
+    NSString *bp = [[NSBundle mainBundle] bundlePath];
+    snprintf(g_scd, sizeof g_scd, "%s/nxs_scd", [bp UTF8String]);
+    nxs_log("scd=%s ok=%d", g_scd, o_access ? (o_access(g_scd, F_OK) == 0) : -1);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
                    dispatch_get_main_queue(), ^{
         [[NXS shared] build];
