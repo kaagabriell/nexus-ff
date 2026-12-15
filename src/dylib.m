@@ -7,9 +7,14 @@
 #import <stdarg.h>
 #import <string.h>
 
-#define NXS_VER "2.2"
+#define NXS_VER "3.0"
 
 typedef struct Il2CppDomain Il2CppDomain;
+typedef struct Il2CppAssembly Il2CppAssembly;
+typedef struct Il2CppImage Il2CppImage;
+typedef struct Il2CppClass Il2CppClass;
+typedef struct Il2CppType Il2CppType;
+typedef struct MethodInfo MethodInfo;
 typedef struct { void *rep; void *orig; } nxs_ipo;
 
 extern CFTypeRef SecTaskCopyValueForEntitlement(void *task, CFStringRef key, CFErrorRef **err);
@@ -26,10 +31,12 @@ static UILabel *gStatus = nil;
 static int gTries = 0;
 static int gAssemblies = -1;
 static BOOL gAttached = NO;
+static BOOL gResolverDone = NO;
 
 static void say(NSString *s);
 static void rawlog(const char *fmt, ...);
 static void toggleMenu(void);
+static void runResolver(void);
 
 static CFTypeRef repl_STCVFE(void *task, CFStringRef key, CFErrorRef **err);
 static CFStringRef repl_STCSI(void *task, CFErrorRef **err);
@@ -102,34 +109,8 @@ static NSString *dummyFor(const char *p) {
 static void nxsPrep(void) {
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     gDummyDir = [docs stringByAppendingPathComponent:@"scd"];
-    NSFileManager *fm = [NSFileManager defaultManager];
-    [fm createDirectoryAtPath:gDummyDir withIntermediateDirectories:YES attributes:nil error:NULL];
-    NSArray *names = @[ @"FreeFire.sinf", @"FreeFire.supf", @"FreeFire.supp", @"Manifest.plist",
-                        @"FreeFireMAX.sinf", @"FreeFireMAX.supf", @"freefireth.supp", @"freefiremax.supp",
-                        @"freefireth", @"CrackerXI", @"MDConfig.plist", @"SignedByEsign",
-                        @"SignByEsign", @"BroAreYouRetarded.dylib" ];
-    int made = 0;
-    for (NSString *n in names) {
-        NSString *fp = [gDummyDir stringByAppendingPathComponent:n];
-        if ([fm fileExistsAtPath:fp]) continue;
-        NSMutableData *d = [NSMutableData dataWithLength:256];
-        if ([n hasSuffix:@".sinf"]) {
-            d = [NSMutableData dataWithLength:768];
-            uint8_t *b = d.mutableBytes;
-            b[2] = 3;
-            memcpy(b + 4, "sinf", 4);
-        } else if ([n hasSuffix:@".plist"]) {
-            NSString *x = @"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict/></plist>\n";
-            d = [[x dataUsingEncoding:NSUTF8StringEncoding] mutableCopy];
-        }
-        if ([d writeToFile:fp atomically:NO]) made++;
-    }
-    say([NSString stringWithFormat:@"scd: %d novos", made]);
-    for (NSString *n in names) {
-        NSString *fp = [gDummyDir stringByAppendingPathComponent:n];
-        NSDictionary *a = [fm attributesOfItemAtPath:fp error:NULL];
-        say([NSString stringWithFormat:@"scd %@ %llu", n, a ? [a fileSize] : 0ULL]);
-    }
+    [[NSFileManager defaultManager] createDirectoryAtPath:gDummyDir withIntermediateDirectories:YES attributes:nil error:NULL];
+    say(@"scd pronto");
 }
 
 static CFTypeRef repl_STCVFE(void *task, CFStringRef key, CFErrorRef **err) {
@@ -159,7 +140,6 @@ static CFTypeRef repl_STCVFE(void *task, CFStringRef key, CFErrorRef **err) {
 }
 
 static CFStringRef repl_STCSI(void *task, CFErrorRef **err) {
-    rawlog("STCSI -> com.dts.freefireth\n");
     return (CFStringRef)CFBridgingRetain(@"com.dts.freefireth");
 }
 
@@ -178,10 +158,7 @@ static int repl_open(const char *p, int f, ...) {
         NSString *d = dummyFor(p);
         if (d) {
             int r2 = fn(d.UTF8String, f, m);
-            rawlog("SPOOF open %d %s\n", r2, p);
             if (r2 >= 0) return r2;
-        } else {
-            rawlog("SPOOF open sem dummy %s\n", p);
         }
     }
     if (interesting(p)) rawlog("open %d %s\n", r, p);
@@ -203,11 +180,9 @@ static int repl_openat(int d, const char *p, int f, ...) {
         NSString *dd = dummyFor(p);
         if (dd) {
             int r2 = fn(AT_FDCWD, dd.UTF8String, f, m);
-            rawlog("SPOOF openat %d %s\n", r2, p);
             if (r2 >= 0) return r2;
         }
     }
-    if (interesting(p)) rawlog("openat %d %s\n", r, p);
     return r;
 }
 
@@ -215,11 +190,7 @@ static int repl_access(const char *p, int m) {
     int (*fn)(const char *, int) = (int (*)(const char *, int))g_ipo[4].orig;
     if (!fn) return -1;
     int r = fn(p, m);
-    if (r < 0 && nxsMissing(p) && dummyFor(p)) {
-        rawlog("SPOOF access %s\n", p);
-        return 0;
-    }
-    if (interesting(p)) rawlog("access %d %s\n", r, p);
+    if (r < 0 && nxsMissing(p) && dummyFor(p)) return 0;
     return r;
 }
 
@@ -227,11 +198,7 @@ static int repl_faccessat(int d, const char *p, int m, int fl) {
     int (*fn)(int, const char *, int, int) = (int (*)(int, const char *, int, int))g_ipo[5].orig;
     if (!fn) return -1;
     int r = fn(d, p, m, fl);
-    if (r < 0 && nxsMissing(p) && dummyFor(p)) {
-        rawlog("SPOOF faccessat %s\n", p);
-        return 0;
-    }
-    if (interesting(p)) rawlog("faccessat %d %s\n", r, p);
+    if (r < 0 && nxsMissing(p) && dummyFor(p)) return 0;
     return r;
 }
 
@@ -244,10 +211,8 @@ static int spoofStat(const char *p, struct stat *st, int idx) {
         st->st_mode = S_IFREG | 0444;
         st->st_size = 768;
         st->st_nlink = 1;
-        rawlog("SPOOF stat %s\n", p);
         return 0;
     }
-    if (interesting(p)) rawlog("stat %d %s\n", r, p);
     return r;
 }
 
@@ -264,8 +229,6 @@ static int repl_csops(pid_t pid, unsigned int op, void *buf, size_t len) {
         uint32_t n = f & ~0x4u & ~0x2u;
         *(uint32_t *)buf = n;
         rawlog("csops status 0x%x -> 0x%x\n", f, n);
-    } else {
-        rawlog("csops 0x%x -> %d\n", op, r);
     }
     return r;
 }
@@ -277,7 +240,90 @@ static int repl_csops(pid_t pid, unsigned int op, void *buf, size_t len) {
 + (instancetype)shared { static Nxs *s = nil; if (!s) s = [Nxs new]; return s; }
 - (void)onTap:(UITapGestureRecognizer *)g { toggleMenu(); }
 - (void)onClose:(id)s { toggleMenu(); }
+- (void)onRes:(id)s { gResolverDone = NO; runResolver(); }
 @end
+
+static int kw(const char *s) {
+    if (!s) return 0;
+    if (strstr(s, "HeadShot") || strstr(s, "Headshot")) return 1;
+    if (strstr(s, "BodyPart")) return 1;
+    if (strstr(s, "Neck")) return 1;
+    if (strstr(s, "HitBox") || strstr(s, "Hitbox")) return 1;
+    if (strstr(s, "HitPart")) return 1;
+    if (strstr(s, "Bone")) return 1;
+    return 0;
+}
+
+static void runResolver(void) {
+    if (gResolverDone) return;
+    gResolverDone = YES;
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{
+        NSString *up = [[[NSBundle mainBundle] bundlePath]
+            stringByAppendingPathComponent:@"Frameworks/UnityFramework.framework/UnityFramework"];
+        void *h = dlopen(up.UTF8String, RTLD_NOW);
+        if (!h) { say(@"res: dlopen falhou"); return; }
+
+        Il2CppDomain *(*f_dom)(void) = dlsym(h, "il2cpp_domain_get");
+        const Il2CppAssembly **(*f_asms)(const Il2CppDomain *, size_t *) =
+            dlsym(h, "il2cpp_domain_get_assemblies");
+        const Il2CppImage *(*f_img)(const Il2CppAssembly *) = dlsym(h, "il2cpp_assembly_get_image");
+        const char *(*f_imgname)(const Il2CppImage *) = dlsym(h, "il2cpp_image_get_name");
+        size_t (*f_cc)(const Il2CppImage *) = dlsym(h, "il2cpp_image_get_class_count");
+        Il2CppClass *(*f_cl)(const Il2CppImage *, size_t) = dlsym(h, "il2cpp_image_get_class");
+        const char *(*f_cn)(Il2CppClass *) = dlsym(h, "il2cpp_class_get_name");
+        const char *(*f_cns)(Il2CppClass *) = dlsym(h, "il2cpp_class_get_namespace");
+        const MethodInfo *(*f_ms)(Il2CppClass *, void **) = dlsym(h, "il2cpp_class_get_methods");
+        const char *(*f_mn)(const MethodInfo *) = dlsym(h, "il2cpp_method_get_name");
+        uint32_t (*f_pc)(const MethodInfo *) = dlsym(h, "il2cpp_method_get_param_count");
+        const Il2CppType *(*f_pt)(const MethodInfo *, uint32_t) = dlsym(h, "il2cpp_method_get_param");
+        char *(*f_tn)(const Il2CppType *) = dlsym(h, "il2cpp_type_get_name");
+
+        if (!f_dom || !f_asms || !f_img || !f_cc || !f_cl || !f_cn || !f_ms || !f_mn) {
+            say(@"res: simbolos ausentes");
+            return;
+        }
+        Il2CppDomain *dom = f_dom();
+        size_t n = 0;
+        const Il2CppAssembly **asms = f_asms(dom, &n);
+        say([NSString stringWithFormat:@"res inicio asm=%zu", n]);
+        int lines = 0;
+        for (size_t a = 0; a < n && lines < 3000; a++) {
+            const Il2CppImage *im = f_img(asms[a]);
+            if (!im) continue;
+            const char *imn = f_imgname ? f_imgname(im) : "?";
+            size_t cc = f_cc(im);
+            for (size_t c = 0; c < cc && lines < 3000; c++) {
+                Il2CppClass *cl = f_cl(im, c);
+                if (!cl) continue;
+                const char *cn = f_cn(cl);
+                const char *cns = f_cns ? f_cns(cl) : "";
+                int clsHit = kw(cn);
+                void *it = NULL;
+                const MethodInfo *m;
+                while ((m = f_ms(cl, &it))) {
+                    const char *mn = f_mn(m);
+                    if (!clsHit && !kw(mn)) continue;
+                    char params[256];
+                    params[0] = 0;
+                    uint32_t pc = f_pc ? f_pc(m) : 0;
+                    for (uint32_t k = 0; k < pc && k < 6; k++) {
+                        const Il2CppType *pt = f_pt ? f_pt(m, k) : NULL;
+                        char *tn = (pt && f_tn) ? f_tn(pt) : NULL;
+                        strncat(params, tn ? tn : "?", sizeof(params) - strlen(params) - 2);
+                        if (k + 1 < pc) strncat(params, ",", sizeof(params) - strlen(params) - 2);
+                    }
+                    void *ptr = *(void **)m;
+                    rawlog("RES %s %s%s::%s(%s) -> %p\n", imn,
+                           cns && cns[0] ? cns : "", cns && cns[0] ? "." : "",
+                           cn, mn, params, ptr);
+                    lines++;
+                    if (lines >= 3000) break;
+                }
+            }
+        }
+        say([NSString stringWithFormat:@"res fim %d linhas", lines]);
+    });
+}
 
 static void buildPanel(void) {
     if (gPanel || !gHost) return;
@@ -306,17 +352,23 @@ static void buildPanel(void) {
     gStatus = [[UILabel alloc] initWithFrame:CGRectMake(16, 40, w - 32, 20)];
     gStatus.textColor = [UIColor colorWithWhite:0.7 alpha:1];
     gStatus.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
-    gStatus.text = [NSString stringWithFormat:@"asm: %d  csflags: off  scd: real", gAssemblies];
+    gStatus.text = [NSString stringWithFormat:@"asm: %d  bypass: on", gAssemblies];
     [gPanel addSubview:gStatus];
 
-    UIView *line = [[UIView alloc] initWithFrame:CGRectMake(16, 66, w - 32, 1)];
-    line.backgroundColor = [UIColor colorWithWhite:1 alpha:0.15];
-    [gPanel addSubview:line];
+    UIButton *r = [UIButton buttonWithType:UIButtonTypeSystem];
+    r.frame = CGRectMake(16, 70, 160, 34);
+    [r setTitle:@"RESOLVER" forState:UIControlStateNormal];
+    r.titleLabel.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightBold];
+    [r setBackgroundColor:[UIColor colorWithRed:0.15 green:0.5 blue:0.28 alpha:1]];
+    r.layer.cornerRadius = 8;
+    [r addTarget:Nxs.shared action:@selector(onRes:) forControlEvents:UIControlEventTouchUpInside];
+    [gPanel addSubview:r];
 
-    UILabel *ph = [[UILabel alloc] initWithFrame:CGRectMake(16, 80, w - 32, 40)];
-    ph.text = @"v2.2: csops mascarado + SC_Info real";
+    UILabel *ph = [[UILabel alloc] initWithFrame:CGRectMake(16, 116, w - 32, 40)];
+    ph.text = @"v3.0: mapa de metodos BodyPart/Neck";
     ph.textColor = [UIColor colorWithWhite:0.55 alpha:1];
     ph.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular];
+    ph.numberOfLines = 2;
     [gPanel addSubview:ph];
 
     gPanel.alpha = 0;
@@ -332,11 +384,9 @@ static void toggleMenu(void) {
         if (gPanel.hidden) {
             gPanel.hidden = NO;
             [UIView animateWithDuration:0.15 animations:^{ gPanel.alpha = 1; }];
-            say(@"menu aberto");
         } else {
             [UIView animateWithDuration:0.15 animations:^{ gPanel.alpha = 0; }
                              completion:^(BOOL f){ gPanel.hidden = YES; }];
-            say(@"menu fechado");
         }
     });
 }
@@ -344,7 +394,7 @@ static void toggleMenu(void) {
 static void attachToGame(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (gAttached) return;
-        if (gTries++ > 60) { say(@"desisti de anexar"); return; }
+        if (gTries++ > 60) return;
         UIWindow *w = UIApplication.sharedApplication.keyWindow;
         UIView *v = w.rootViewController.view;
         if (!v) {
@@ -360,7 +410,6 @@ static void attachToGame(void) {
         g.cancelsTouchesInView = NO;
         [gHost addGestureRecognizer:g];
         gAttached = YES;
-        say(@"gesto 3 dedos instalado");
     });
 }
 
@@ -368,24 +417,23 @@ static void probeIl2cpp(void) {
     NSString *p = [[[NSBundle mainBundle] bundlePath]
         stringByAppendingPathComponent:@"Frameworks/UnityFramework.framework/UnityFramework"];
     void *h = dlopen(p.UTF8String, RTLD_NOW);
-    if (!h) { say([NSString stringWithFormat:@"dlopen falhou: %s", dlerror()]); return; }
+    if (!h) { return; }
     void *sym = dlsym(h, "il2cpp_domain_get");
-    if (!sym) { say(@"sem il2cpp_domain_get"); return; }
+    if (!sym) { return; }
     typedef Il2CppDomain *(*FnDomain)(void);
     Il2CppDomain *dom = ((FnDomain)sym)();
-    say([NSString stringWithFormat:@"il2cpp ok dom=%p", dom]);
     void *sym2 = dlsym(h, "il2cpp_domain_get_assemblies");
     if (sym2) {
         typedef size_t (*FnAsm)(const Il2CppDomain *, size_t *);
         size_t n = 0;
         ((FnAsm)sym2)(dom, &n);
         gAssemblies = (int)n;
-        say([NSString stringWithFormat:@"assemblies=%zu", n]);
+        say([NSString stringWithFormat:@"il2cpp ok asm=%zu", n]);
     }
 }
 
 static void retryProbe(void) {
-    if (gTries > 80) { say(@"desisti do il2cpp"); return; }
+    if (gTries > 80) return;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         probeIl2cpp();
@@ -398,7 +446,7 @@ __attribute__((constructor)) static void entry(void) {
         NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
         gLogPath = [docs stringByAppendingPathComponent:@"nexus.log"];
         gFd = open(gLogPath.UTF8String, O_WRONLY | O_CREAT | O_APPEND, 0644);
-        say([NSString stringWithFormat:@"NEXUS v%s csops+scd", NXS_VER]);
+        say([NSString stringWithFormat:@"NEXUS v%s", NXS_VER]);
         nxsPrep();
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
