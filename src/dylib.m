@@ -1,4 +1,4 @@
-// NEXUS v4.0
+// NEXUS v4.1
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -15,7 +15,7 @@
 #import <stdlib.h>
 #import <dirent.h>
 
-#define NXS_VER "4.0"
+#define NXS_VER "4.1"
 #define UFSPAN  0x80000000ULL
 #define TAB_W   54
 #define TAB_H   26
@@ -26,6 +26,7 @@ static int g_on = 1;
 static UIView *g_panel;
 static UILabel *g_stat;
 static char g_scd[512];
+static int g_hits = 0;
 
 static void nxs_log(const char *fmt, ...) {
     va_list a; va_start(a, fmt);
@@ -54,6 +55,21 @@ static int cnt(const char *d) {
     }
     closedir(p);
     return n;
+}
+
+static void log_prov(void) {
+    char p[600];
+    snprintf(p, sizeof p, "%s/embedded.mobileprovision",
+             [[[NSBundle mainBundle] bundlePath] UTF8String]);
+    FILE *f = fopen(p, "rb");
+    if (!f) { nxs_log("prov MISS"); return; }
+    static char b[16384];
+    size_t r = fread(b, 1, sizeof b - 1, f);
+    fclose(f);
+    b[r] = 0;
+    char *t = strstr(b, "TeamIdentifier");
+    if (t) nxs_log("prov team %.40s", t + 14);
+    else nxs_log("prov sem team");
 }
 
 // ---------------- SC_Info / integrity spoof ----------------
@@ -90,10 +106,16 @@ static const char *dummyFor(const char *path) {
     const char *b = strrchr(rel, '/');
     b = b ? b + 1 : rel;
     snprintf(g_dum, sizeof g_dum, "%s/%s", g_scd, b);
-    if (o_access(g_dum, F_OK) == 0) return g_dum;
+    if (o_access(g_dum, F_OK) == 0) {
+        if (g_hits < 40) { g_hits++; nxs_log("hit %s", b); }
+        return g_dum;
+    }
     snprintf(g_dum, sizeof g_dum, "%s/Documents/scd/%s",
              [NSHomeDirectory() UTF8String], b);
-    if (o_access(g_dum, F_OK) == 0) return g_dum;
+    if (o_access(g_dum, F_OK) == 0) {
+        if (g_hits < 40) { g_hits++; nxs_log("hitD %s", b); }
+        return g_dum;
+    }
     return NULL;
 }
 
@@ -462,6 +484,7 @@ static void nxs_entry(void) {
     nxs_log("=== NEXUS v" NXS_VER " ===");
     nxs_log("scd=%s n=%d", g_scd, cnt(g_scd));
     nxs_log("docscd=%s n=%d", doc, cnt(doc));
+    log_prov();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
                    dispatch_get_main_queue(), ^{
         [[NXS shared] build];
