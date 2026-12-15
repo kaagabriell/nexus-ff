@@ -1,4 +1,4 @@
-// NEXUS v3.5
+// NEXUS v3.6
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -14,8 +14,12 @@
 #import <string.h>
 #import <stdlib.h>
 
-#define NXS_VER "3.5"
+#define NXS_VER "3.6"
 #define UFSPAN  0x80000000ULL
+#define TAB_W   54
+#define TAB_H   26
+#define PAN_W   176
+#define PAN_H   214
 
 static int g_on = 1;
 static UIView *g_panel;
@@ -297,31 +301,22 @@ static void do_patch(void) {
 
 // ---------------- UI ----------------
 
-@interface NXSPass : UIView
-@end
-
-@implementation NXSPass
-- (UIView *)hitTest:(CGPoint)p withEvent:(UIEvent *)e {
-    if (g_panel && !g_panel.hidden) {
-        CGPoint q = [g_panel convertPoint:p fromView:self];
-        if (CGRectContainsPoint(g_panel.bounds, q)) return [super hitTest:p withEvent:e];
-    }
-    return nil;
-}
-@end
-
 @interface NXS : NSObject
 + (instancetype)shared;
 - (void)build;
+- (void)expand;
+- (void)collapse;
+- (void)tabTap:(id)s;
 - (void)toggle:(id)s;
 - (void)scanTap:(id)s;
 - (void)patchTap:(id)s;
 - (void)hideTap:(id)s;
-- (void)threeFinger:(UITapGestureRecognizer *)g;
 @end
 
 static UIWindow *g_win;
+static UIButton *g_tab;
 static UIButton *g_btnOn;
+static CGFloat g_x = 10, g_y = 58;
 
 @implementation NXS
 + (instancetype)shared {
@@ -338,23 +333,25 @@ static UIButton *g_btnOn;
 
     g_win = [[UIWindow alloc] initWithWindowScene:sc];
     g_win.windowLevel = UIWindowLevelNormal + 1;
+    g_win.frame = CGRectMake(g_x, g_y, TAB_W, TAB_H);
     g_win.backgroundColor = UIColor.clearColor;
     UIViewController *vc = [UIViewController new];
-    vc.view = [NXSPass new];
     vc.view.backgroundColor = UIColor.clearColor;
     g_win.rootViewController = vc;
     g_win.hidden = NO;
 
-    UITapGestureRecognizer *g = [[UITapGestureRecognizer alloc]
-        initWithTarget:self action:@selector(threeFinger:)];
-    g.numberOfTouchesRequired = 3;
-    g.cancelsTouchesInView = NO;
-    UIWindow *host = nil;
-    for (UIWindow *w in sc.windows) if (w != g_win) { host = w; break; }
-    [host addGestureRecognizer:g];
+    g_tab = [UIButton buttonWithType:UIButtonTypeSystem];
+    g_tab.frame = CGRectMake(0, 0, TAB_W, TAB_H);
+    g_tab.backgroundColor = [UIColor colorWithWhite:0 alpha:0.6];
+    g_tab.layer.cornerRadius = 7;
+    [g_tab setTitle:@"NXS" forState:UIControlStateNormal];
+    [g_tab setTitleColor:UIColor.greenColor forState:UIControlStateNormal];
+    g_tab.titleLabel.font = [UIFont boldSystemFontOfSize:12];
+    [g_tab addTarget:self action:@selector(tabTap:) forControlEvents:UIControlEventTouchUpInside];
+    [vc.view addSubview:g_tab];
 
-    g_panel = [[UIView alloc] initWithFrame:CGRectMake(10, 58, 176, 214)];
-    g_panel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.82];
+    g_panel = [[UIView alloc] initWithFrame:CGRectMake(0, 0, PAN_W, PAN_H)];
+    g_panel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.86];
     g_panel.layer.cornerRadius = 10;
     g_panel.hidden = YES;
 
@@ -389,25 +386,30 @@ static UIButton *g_btnOn;
     }
 
     UILabel *k = [[UILabel alloc] initWithFrame:CGRectMake(8, 184, 160, 24)];
-    k.text = @"3 dedos = menu";
+    k.text = @"aba NXS = abrir";
     k.textColor = UIColor.lightGrayColor;
     k.font = [UIFont systemFontOfSize:9];
     [g_panel addSubview:k];
 
     [vc.view addSubview:g_panel];
-    nxs_log("ui ok host=%p", host);
+    nxs_log("ui ok");
 }
 
-- (void)threeFinger:(UITapGestureRecognizer *)g {
-    if (g_win.hidden) {
-        g_win.hidden = NO;
-        g_panel.hidden = NO;
-        nxs_log("menu=show");
-        return;
-    }
-    g_panel.hidden = !g_panel.hidden;
-    nxs_log("menu=%d", !g_panel.hidden);
+- (void)expand {
+    g_tab.hidden = YES;
+    g_win.frame = CGRectMake(g_x, g_y, PAN_W, PAN_H);
+    g_panel.hidden = NO;
+    nxs_log("menu=open");
 }
+
+- (void)collapse {
+    g_panel.hidden = YES;
+    g_win.frame = CGRectMake(g_x, g_y, TAB_W, TAB_H);
+    g_tab.hidden = NO;
+    nxs_log("menu=closed");
+}
+
+- (void)tabTap:(id)s { [self expand]; }
 - (void)toggle:(id)s {
     g_on = !g_on;
     [g_btnOn setTitle:(g_on ? @"BYPASS: ON" : @"BYPASS: OFF") forState:UIControlStateNormal];
@@ -415,7 +417,7 @@ static UIButton *g_btnOn;
 }
 - (void)scanTap:(id)s { nxs_log("tap res"); do_scan(); }
 - (void)patchTap:(id)s { nxs_log("tap patch"); do_patch(); }
-- (void)hideTap:(id)s { g_win.hidden = YES; nxs_log("menu=hide"); }
+- (void)hideTap:(id)s { [self collapse]; }
 @end
 
 __attribute__((constructor))
