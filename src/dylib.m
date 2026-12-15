@@ -261,7 +261,6 @@ static void do_patch(void) {
 @interface NXS : NSObject
 + (instancetype)shared;
 - (void)build;
-- (void)show;
 - (void)toggle:(id)s;
 - (void)scanTap:(id)s;
 - (void)patchTap:(id)s;
@@ -336,7 +335,6 @@ static UIButton *g_btnOn;
     nxs_log("ui ok");
 }
 
-- (void)show { g_panel.hidden = NO; }
 - (void)threeFinger:(UITapGestureRecognizer *)g {
     g_panel.hidden = !g_panel.hidden;
 }
